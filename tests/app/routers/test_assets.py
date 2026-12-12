@@ -12,6 +12,12 @@ from app.cache.asset_cache import AssetCache
 from app.storage.local import LocalStorageBackend
 from app.utils.token_utils import derive_secret, sign_serve_url
 
+# "españa 1.jpg" as macOS sends it: "n" + U+0303 COMBINING TILDE.
+NFD_FILENAME = "espan\u0303a 1.jpg"
+EXPECTED_DISPOSITION = (
+    "inline; filename=\"espana 1.jpg\"; filename*=UTF-8''espa%C3%B1a%201.jpg"
+)
+
 
 class MockStorageBackend:
     """Minimal storage mock for router tests — avoids hitting real S3."""
@@ -483,3 +489,89 @@ class TestServeAssetRoute:
 
         assert response.status_code == 502
         assert "cache-control" not in response.headers
+
+    @staticmethod
+    def _cache_with_filename(filename):
+        underlying = Mock()
+        underlying.read.return_value = {
+            "found": True,
+            "mime_type": "image/jpeg",
+            "filename": filename,
+        }
+        return AssetCache(underlying)
+
+    def test_serve_asset_s3_non_latin1_filename_returns_200(self, client, setup_asset):
+        """macOS uploads send accented names decomposed (n + U+0303); the
+        filename has no Latin-1 form and used to make the serve route 500."""
+        cache = self._cache_with_filename(NFD_FILENAME)
+        client.app.dependency_overrides[get_asset_cache] = lambda: cache
+        try:
+            response = self._serve_from_s3(client, setup_asset, 200, b"image bytes")
+        finally:
+            del client.app.dependency_overrides[get_asset_cache]
+
+        assert response.status_code == 200
+        assert response.content == b"image bytes"
+        assert response.headers["cache-control"] == (
+            "public, max-age=31536000, immutable"
+        )
+        assert response.headers["content-disposition"] == EXPECTED_DISPOSITION
+
+    def test_serve_asset_local_non_latin1_filename_returns_200(
+        self, client, setup_asset, tmp_path
+    ):
+        storage = LocalStorageBackend(storage_dir=tmp_path)
+        (storage.private_dir / str(setup_asset.id)).write_bytes(b"fake bytes")
+        cache = self._cache_with_filename(NFD_FILENAME)
+
+        client.app.dependency_overrides[get_storage_backend] = lambda: storage
+        client.app.dependency_overrides[get_asset_cache] = lambda: cache
+        try:
+            payload = self._sign(str(setup_asset.id))
+            response = client.get(f"/assets/serve/{payload}")
+        finally:
+            del client.app.dependency_overrides[get_storage_backend]
+            del client.app.dependency_overrides[get_asset_cache]
+
+        assert response.status_code == 200
+        assert response.content == b"fake bytes"
+        assert response.headers["content-disposition"] == EXPECTED_DISPOSITION
+        assert response.headers["cache-control"] == (
+            "public, max-age=31536000, immutable"
+        )
+
+    def test_serve_asset_s3_failure_before_response_closes_upstream(
+        self, client, setup_asset
+    ):
+        """If building the response fails, the upstream S3 request must not
+        have been left open."""
+        cache = self._cache_with_filename("photo.png")
+        client.app.dependency_overrides[get_asset_cache] = lambda: cache
+        clients = []
+        real_async_client = httpx.AsyncClient
+
+        def tracking_client():
+            c = real_async_client(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200))
+            )
+            clients.append(c)
+            return c
+
+        client.app.dependency_overrides[get_storage_backend] = MockStorageBackend
+        try:
+            with (
+                patch("app.routers.assets.httpx.AsyncClient", tracking_client),
+                patch(
+                    "app.routers.assets.content_disposition",
+                    side_effect=RuntimeError("boom"),
+                ),
+            ):
+                payload = self._sign(str(setup_asset.id))
+                response = client.get(f"/assets/serve/{payload}")
+        finally:
+            del client.app.dependency_overrides[get_storage_backend]
+            del client.app.dependency_overrides[get_asset_cache]
+
+        assert response.status_code == 500
+        assert "boom" not in response.text
+        assert all(c.is_closed for c in clients)
