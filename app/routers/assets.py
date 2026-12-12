@@ -29,10 +29,12 @@ from pydantic import BaseModel, Field
 import os
 from datetime import datetime
 import httpx
+import logging
 import tempfile
 from urllib.parse import urlparse
 
 from app.utils.auth import get_current_user
+from app.utils.content_disposition import content_disposition
 from app.utils.token_utils import verify_signed_url
 from app.routers.utils.dependencies import (
     get_asset_by_id,
@@ -42,6 +44,8 @@ from app.routers.utils.dependencies import (
 )
 from app.services.processors.base import ProcessorContext
 from app.providers import AnalysisProvider
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 
@@ -143,9 +147,8 @@ async def serve_asset_via_signed_url(
             return FileResponse(
                 file_path,
                 media_type=metadata.mime_type,
-                filename=metadata.filename,
                 headers={
-                    "Content-Disposition": f"inline; filename={metadata.filename}",
+                    "Content-Disposition": content_disposition(metadata.filename),
                     "Cache-Control": "public, max-age=31536000, immutable",
                     "ETag": etag,
                     "Last-Modified": last_modified.strftime(
@@ -156,6 +159,16 @@ async def serve_asset_via_signed_url(
 
         # For S3 and other backends: proxy the bytes through the server.
         # This avoids exposing presigned URLs to clients and works with existing /serve/ tokens.
+
+        # Asset bytes never change for a given id, so serve URLs (e.g. images
+        # embedded in emails) can be cached by clients/proxies/CDNs for good.
+        # Built before the upstream request is opened, so a failure here
+        # can't leak it.
+        headers = {
+            "Content-Disposition": content_disposition(metadata.filename),
+            "Cache-Control": "public, max-age=31536000, immutable",
+        }
+
         presigned_url = await run_in_threadpool(storage.get_url, asset_id)
 
         # Open the upstream response before committing to a 200, so an S3
@@ -182,12 +195,6 @@ async def serve_asset_via_signed_url(
                 status_code=502, detail="Error fetching asset from storage"
             )
 
-        # Asset bytes never change for a given id, so serve URLs (e.g. images
-        # embedded in emails) can be cached by clients/proxies/CDNs for good.
-        headers = {
-            "Content-Disposition": f"inline; filename={metadata.filename}",
-            "Cache-Control": "public, max-age=31536000, immutable",
-        }
         for name in ("Content-Length", "Content-Encoding", "ETag", "Last-Modified"):
             if name in s3_response.headers:
                 headers[name] = s3_response.headers[name]
@@ -201,8 +208,10 @@ async def serve_asset_via_signed_url(
 
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error serving asset: {str(e)}")
+    except Exception:
+        # Public, unauthenticated route: log the cause, don't echo it.
+        logger.exception("Error serving asset")
+        raise HTTPException(status_code=500, detail="Error serving asset")
 
 
 @router.get("/download/{token}")
