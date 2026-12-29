@@ -6,5 +6,18 @@ class AssetState(Enum):
 
     PENDING = "pending"  # Asset record created, asset upload not started
     UPLOADING = "uploading"  # Asset upload in progress
-    COMPLETED = "completed"  # Asset upload completed successfully
-    FAILED = "failed"  # Asset upload failed
+    PROCESSING = "processing"  # Stored; extraction/summary running in the worker
+    COMPLETED = "completed"  # Stored, and any requested processing finished
+    PROCESSING_FAILED = "processing_failed"  # Stored, but extraction/summary failed
+    FAILED = "failed"  # Asset upload failed; the file may not be stored
+
+
+class AssetClassification(Enum):
+    """Access class for an asset (PRD 0006).
+
+    Legacy rows created before classification existed have a NULL value and are
+    treated as shareable by the serve endpoint only.
+    """
+
+    PRIVATE = "private"  # Requires an authorized project member to read
+    SHAREABLE = "shareable"  # Intentionally reachable by signed serve URL

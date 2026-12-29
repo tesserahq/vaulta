@@ -1,5 +1,6 @@
-from fastapi import APIRouter, UploadFile, Depends, HTTPException, Form, Query
+from fastapi import APIRouter, UploadFile, Depends, HTTPException, Form, Query, Request
 from typing import Optional, List, Dict, Any
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from app.storage.base import StorageBackend
@@ -8,11 +9,18 @@ from app.storage.local import LocalStorageBackend
 from uuid import UUID
 from sqlalchemy.orm import Session
 from app.cache.asset_cache import AssetCache
+from app.constants.asset import AssetClassification
+from app.services.project_authorization import GLOBAL_DOMAIN, authorize_asset_action
 from app.commands.assets.delete_asset_command import DeleteAssetCommand
 from app.db import get_db
 from app.services.asset_lookup import get_asset_for_serving
-from app.services.asset_upload import upload_asset
-from app.schemas.asset import AssetSearchQuery, AssetUploadResponse, Asset
+from app.services.asset_upload import ProcessingRequest, upload_asset
+from app.schemas.asset import (
+    AssetDetail,
+    AssetSearchQuery,
+    AssetUploadResponse,
+    Asset,
+)
 from app.schemas.common import MessageResponse
 from app.models.user import User
 from app.repositories.asset_repository import AssetRepository
@@ -21,26 +29,23 @@ from pydantic import BaseModel, Field
 import os
 from datetime import datetime
 import httpx
+import logging
 import tempfile
 from urllib.parse import urlparse
 
 from app.utils.auth import get_current_user
+from app.utils.content_disposition import content_disposition
 from app.utils.token_utils import verify_signed_url
-from app.providers import AnalysisProvider
 from app.routers.utils.dependencies import (
     get_asset_by_id,
     get_asset_cache,
     get_validated_file,
     resolve_analysis_config,
 )
-from app.services.processors.analysis import AnalysisProcessor
 from app.services.processors.base import ProcessorContext
-from app.services.processors.modela import (
-    ModelaAnalysisProcessor,
-    ModelaSummarizationProcessor,
-)
-from app.services.processors.summarization import SummarizationProcessor
-from app.services.summarization.claude import ClaudeSummarizationService
+from app.providers import AnalysisProvider
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 
@@ -51,7 +56,7 @@ def get_storage_backend() -> StorageBackend:
 
 
 @router.get("", response_model=List[Asset])
-async def get_all_assets(
+def get_all_assets(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(
         100, ge=1, le=1000, description="Maximum number of records to return"
@@ -71,14 +76,38 @@ async def get_all_assets(
     return assets
 
 
-@router.get("/{asset_id}", response_model=Asset)
-async def get_asset(
-    asset: Asset = Depends(get_asset_by_id),
+@router.get("/{asset_id}", response_model=AssetDetail)
+def get_asset(
+    asset_id: UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Get a specific asset by UUID."""
+    """Get a specific asset by UUID, including extracted_data and summary.
+
+    Uploads that ask for extraction or a summary return in `processing`; poll
+    this endpoint until `state` is `completed` or `processing_failed`.
+
+    Reads Postgres directly rather than through the record cache, so the
+    decrypted extraction and summary are never written to Redis.
+    """
+    asset = AssetRepository(db).get_asset(asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
     return asset
+
+
+def _load_serving_metadata(asset_uuid: UUID, db: Session, cache: AssetCache):
+    """Look up what serving an asset needs, then release the DB connection.
+
+    FastAPI doesn't close ``Depends(get_db)`` sessions until the full response
+    (including a StreamingResponse body) has been sent, so without the close
+    the connection would sit checked out of the pool for the entire file
+    transfer/S3 fetch instead of just this lookup.
+    """
+    try:
+        return get_asset_for_serving(asset_uuid, AssetRepository(db), cache)
+    finally:
+        db.close()
 
 
 @router.get("/serve/{payload}")
@@ -98,15 +127,9 @@ async def serve_asset_via_signed_url(
         except ValueError:
             raise HTTPException(status_code=404, detail="Asset not found")
 
-        asset_repository = AssetRepository(db)
-        metadata = get_asset_for_serving(asset_uuid, asset_repository, cache)
-
-        # Release the DB connection now: FastAPI doesn't close `Depends(get_db)`
-        # sessions until the full response (including a StreamingResponse body)
-        # has been sent, so without this the connection would sit checked out
-        # of the pool for the entire file transfer/S3 fetch instead of just
-        # this lookup.
-        db.close()
+        metadata = await run_in_threadpool(
+            _load_serving_metadata, asset_uuid, db, cache
+        )
 
         if metadata is None:
             raise HTTPException(status_code=404, detail="Asset not found")
@@ -124,9 +147,8 @@ async def serve_asset_via_signed_url(
             return FileResponse(
                 file_path,
                 media_type=metadata.mime_type,
-                filename=metadata.filename,
                 headers={
-                    "Content-Disposition": f"inline; filename={metadata.filename}",
+                    "Content-Disposition": content_disposition(metadata.filename),
                     "Cache-Control": "public, max-age=31536000, immutable",
                     "ETag": etag,
                     "Last-Modified": last_modified.strftime(
@@ -137,7 +159,17 @@ async def serve_asset_via_signed_url(
 
         # For S3 and other backends: proxy the bytes through the server.
         # This avoids exposing presigned URLs to clients and works with existing /serve/ tokens.
-        presigned_url = await storage.get_url(asset_id)
+
+        # Asset bytes never change for a given id, so serve URLs (e.g. images
+        # embedded in emails) can be cached by clients/proxies/CDNs for good.
+        # Built before the upstream request is opened, so a failure here
+        # can't leak it.
+        headers = {
+            "Content-Disposition": content_disposition(metadata.filename),
+            "Cache-Control": "public, max-age=31536000, immutable",
+        }
+
+        presigned_url = await run_in_threadpool(storage.get_url, asset_id)
 
         # Open the upstream response before committing to a 200, so an S3
         # error isn't streamed back to the client as the asset (and then
@@ -163,12 +195,6 @@ async def serve_asset_via_signed_url(
                 status_code=502, detail="Error fetching asset from storage"
             )
 
-        # Asset bytes never change for a given id, so serve URLs (e.g. images
-        # embedded in emails) can be cached by clients/proxies/CDNs for good.
-        headers = {
-            "Content-Disposition": f"inline; filename={metadata.filename}",
-            "Cache-Control": "public, max-age=31536000, immutable",
-        }
         for name in ("Content-Length", "Content-Encoding", "ETag", "Last-Modified"):
             if name in s3_response.headers:
                 headers[name] = s3_response.headers[name]
@@ -182,12 +208,14 @@ async def serve_asset_via_signed_url(
 
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error serving asset: {str(e)}")
+    except Exception:
+        # Public, unauthenticated route: log the cause, don't echo it.
+        logger.exception("Error serving asset")
+        raise HTTPException(status_code=500, detail="Error serving asset")
 
 
 @router.get("/download/{token}")
-async def download_asset(
+def download_asset(
     token: str,
     storage: StorageBackend = Depends(get_storage_backend),
     db: Session = Depends(get_db),
@@ -243,7 +271,7 @@ class AssetQuery(BaseModel):
 
 
 @router.post("/search", response_model=List[Asset])
-async def get_assets_by_labels(
+def get_assets_by_labels(
     query: AssetQuery,
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(
@@ -286,14 +314,36 @@ async def get_assets_by_labels(
 
 
 @router.post("", response_model=AssetUploadResponse)
-async def upload_asset_endpoint(
+def upload_asset_endpoint(
+    request: Request,
     file: UploadFile = Depends(get_validated_file),
     name: Optional[str] = Form(None),
     labels: Optional[str] = Form(None),
     extract_data: bool = Form(False),
     config_id: Optional[UUID] = Form(None),
+    provider: Optional[str] = Form(
+        None,
+        description=(
+            "Optional extraction provider for this upload (e.g. 'modela'), "
+            "overriding the analysis config's provider."
+        ),
+    ),
+    provider_params: Optional[str] = Form(
+        None,
+        description=(
+            "Optional JSON object merged over the analysis config's "
+            'provider_params for this upload, e.g. {"model": "will-scan"}.'
+        ),
+    ),
     summarize: bool = Form(False),
     project_id: Optional[str] = Form(None),
+    visibility: Optional[str] = Form(
+        None,
+        description=(
+            "Access class: 'private' (default) or 'shareable'. 'shareable' makes the "
+            "asset reachable by signed serve URL without login."
+        ),
+    ),
     expires_in: Optional[int] = Form(
         None,
         description=(
@@ -313,7 +363,17 @@ async def upload_asset_endpoint(
     - file: The asset to upload (required)
     - name: Optional custom name for the asset
     - labels: Optional JSON string containing a dictionary of labels
-    - extract_data: Optional boolean flag to extract data from the document using DocumentAnalyzer
+    - extract_data: Optional boolean flag to extract data from the document
+    - summarize: Optional boolean flag to generate a prose summary
+    - config_id: Optional AnalysisConfig to use (defaults to the default config)
+    - provider: Optional extraction provider, overriding the config's
+    - provider_params: Optional JSON object merged over the config's
+      provider_params, e.g. {"model": "will-scan"} with provider "modela"
+
+    Extraction and summarization run in the background worker. When either is
+    requested the response comes back with state "processing" and no
+    extracted_data/summary; poll GET /assets/{asset_id} until state is
+    "completed" or "processing_failed".
     - expires_in: Optional seconds; requests a long-lived signed serve_url (e.g. for
       images embedded in outbound emails) instead of the default short-lived URL,
       capped by MAX_SERVE_URL_EXPIRY
@@ -367,48 +427,123 @@ async def upload_asset_endpoint(
                 status_code=400, detail=f"Error parsing labels: {str(e)}"
             )
 
+    extraction_override = _parse_extraction_override(provider, provider_params)
+
     storage = StorageFactory.get_backend()
 
-    ctx = ProcessorContext(
-        user_id=UUID(str(current_user.id)),
-        project_id=project_id or "*",
-    )
+    # Resolve now so an unknown config_id is a 404 here, and the worker uses the
+    # config that was the default at upload time.
     config = (
         resolve_analysis_config(config_id, db) if (extract_data or summarize) else None
     )
+    processing = ProcessingRequest(
+        extract_data=extract_data,
+        summarize=summarize,
+        config_id=config.id if config is not None else None,
+        provider=extraction_override[0],
+        provider_params=extraction_override[1],
+        ctx=ProcessorContext(
+            user_id=UUID(str(current_user.id)),
+            project_id=project_id or "*",
+        ),
+    )
 
-    processors = []
-    if extract_data:
-        if config and config.provider == AnalysisProvider.MODELA:
-            processors.append(ModelaAnalysisProcessor())
-        else:
-            from app.services.analysis.factory import AnalysisFactory
+    project_scope, classification = _resolve_upload_scope(
+        request, current_user, project_id, visibility
+    )
 
-            if config is not None:
-                backend = AnalysisFactory.get_backend(
-                    config.provider, config.provider_params
-                )
-            else:
-                backend = AnalysisFactory.get_backend()
-            if backend:
-                processors.append(AnalysisProcessor(backend))
-    if summarize:
-        if config and config.summarization_provider == AnalysisProvider.MODELA:
-            processors.append(ModelaSummarizationProcessor())
-        else:
-            processors.append(SummarizationProcessor(ClaudeSummarizationService()))
-
-    return await upload_asset(
+    return upload_asset(
         file=file,
         user_id=UUID(str(current_user.id)),
         db=db,
         storage=storage,
         name=name,
         labels=parsed_labels,
-        processors=processors,
-        ctx=ctx,
+        processing=processing,
         expires_in=expires_in,
+        project_id=project_scope,
+        classification=classification,
     )
+
+
+def _parse_extraction_override(
+    provider: Optional[str], provider_params: Optional[str]
+) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Validate the upload's provider / provider_params override (400 if bad)."""
+    if provider is not None:
+        provider = provider.strip() or None
+    if provider is not None and provider not in set(AnalysisProvider):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown provider {provider!r}. "
+                f"Valid options: {', '.join(AnalysisProvider)}"
+            ),
+        )
+
+    params: Optional[Dict[str, Any]] = None
+    if provider_params is not None and provider_params.strip():
+        try:
+            params = json.loads(provider_params)
+        except json.JSONDecodeError:
+            raise HTTPException(
+                status_code=400, detail="provider_params must be a JSON object"
+            )
+        if not isinstance(params, dict):
+            raise HTTPException(
+                status_code=400, detail="provider_params must be a JSON object"
+            )
+    return provider, params
+
+
+def _resolve_upload_scope(
+    request: Request,
+    current_user: User,
+    project_id: Optional[str],
+    visibility: Optional[str],
+) -> tuple[Optional[UUID], str]:
+    """Validate and authorize where an upload goes (PRD 0006).
+
+    Every upload names a project, or "*" for global scope. Custos decides whether the
+    caller may create assets there; a Custos failure refuses the upload.
+    Returns the owning project (None for global scope) and the access class.
+    """
+    if project_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="project_id is required (use '*' for global scope)",
+        )
+    project_scope = _parse_project_scope(project_id)
+    classification = _parse_classification(visibility)
+    user_id = UUID(str(current_user.id))
+    domain = GLOBAL_DOMAIN if project_scope is None else str(project_scope)
+    authorize_asset_action(request, user_id, domain, "create")
+    if classification == AssetClassification.SHAREABLE.value:
+        authorize_asset_action(request, user_id, domain, "publish")
+    return project_scope, classification
+
+
+def _parse_project_scope(project_id: str) -> Optional[UUID]:
+    """Return the owning project for an upload; "*" (global scope) is None."""
+    if project_id == "*":
+        return None
+    try:
+        return UUID(project_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="project_id must be a UUID or '*'")
+
+
+def _parse_classification(visibility: Optional[str]) -> str:
+    """Return the access class for an upload. Defaults to private."""
+    if visibility is None:
+        return AssetClassification.PRIVATE.value
+    valid = {classification.value for classification in AssetClassification}
+    if visibility not in valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"visibility must be one of: {', '.join(sorted(valid))}",
+        )
+    return visibility
 
 
 class AssetDownloadRequest(BaseModel):
@@ -419,10 +554,17 @@ class AssetDownloadRequest(BaseModel):
     labels: Optional[Dict[str, Any]] = Field(
         None, description="Optional labels for the asset"
     )
+    project_id: Optional[str] = Field(
+        None, description="Owning project UUID, or '*' for global scope (required)"
+    )
+    visibility: Optional[str] = Field(
+        None, description="'private' (default) or 'shareable'"
+    )
 
 
 @router.post("/from-url", response_model=AssetUploadResponse)
-async def create_asset_from_url(
+def create_asset_from_url(
+    http_request: Request,
     request: AssetDownloadRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -452,6 +594,12 @@ async def create_asset_from_url(
     }
     ```
     """
+    # Scope is checked before the download's broad exception handler below, which
+    # would otherwise turn an authorization failure into a 500.
+    project_scope, classification = _resolve_upload_scope(
+        http_request, current_user, request.project_id, request.visibility
+    )
+
     # Validate URL
     try:
         parsed_url = urlparse(request.url)
@@ -462,8 +610,8 @@ async def create_asset_from_url(
 
     # Download the file
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(request.url, follow_redirects=True)
+        with httpx.Client(timeout=30.0) as client:
+            response = client.get(request.url, follow_redirects=True)
             response.raise_for_status()
 
             # Get content type and filename from response
@@ -505,7 +653,7 @@ async def create_asset_from_url(
                     # Create a file-like object that upload_asset expects
                     self.file = open(file_path, "rb")
 
-                async def read(self, size: int = -1):
+                def read(self, size: int = -1):
                     if not self._file:
                         self._file = open(self.file_path, "rb")
                     return self._file.read(size)
@@ -547,13 +695,15 @@ async def create_asset_from_url(
             # Use the existing upload logic
             storage = StorageFactory.get_backend()
 
-            return await upload_asset(
+            return upload_asset(
                 file=downloaded_file,
                 user_id=UUID(str(current_user.id)),
                 db=db,
                 storage=storage,
                 name=request.name,
                 labels=request.labels,
+                project_id=project_scope,
+                classification=classification,
             )
 
     except httpx.HTTPStatusError as e:
@@ -572,7 +722,7 @@ async def create_asset_from_url(
 
 
 @router.delete("/{asset_id}", response_model=MessageResponse)
-async def delete_asset(
+def delete_asset(
     asset: Asset = Depends(get_asset_by_id),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),

@@ -1,6 +1,6 @@
 import pytest
 from uuid import uuid4
-from unittest.mock import patch, AsyncMock, Mock
+from unittest.mock import patch, Mock
 import httpx
 
 from app.config import get_settings
@@ -12,18 +12,37 @@ from app.cache.asset_cache import AssetCache
 from app.storage.local import LocalStorageBackend
 from app.utils.token_utils import derive_secret, sign_serve_url
 
+# "españa 1.jpg" as macOS sends it: "n" + U+0303 COMBINING TILDE.
+NFD_FILENAME = "espan\u0303a 1.jpg"
+EXPECTED_DISPOSITION = (
+    "inline; filename=\"espana 1.jpg\"; filename*=UTF-8''espa%C3%B1a%201.jpg"
+)
+
 
 class MockStorageBackend:
     """Minimal storage mock for router tests — avoids hitting real S3."""
 
-    async def save(self, asset_id, file, **kwargs):
+    def save(self, asset_id, file, **kwargs):
         return str(asset_id)
 
-    async def get_url(self, asset_id, **kwargs):
+    def get_url(self, asset_id, **kwargs):
         return f"https://mock-storage.example.com/{asset_id}"
 
-    async def delete(self, asset_id, **kwargs):
+    def delete(self, asset_id, **kwargs):
         return True
+
+
+@pytest.fixture(autouse=True)
+def allow_custos_asset_create():
+    """These tests exercise upload behavior, not Custos; allow every create check.
+
+    The denial and wildcard cases are covered in test_asset_upload_scope.py, which
+    patches this function again with its own behavior.
+    """
+    with patch(
+        "app.routers.assets.authorize_asset_action", new=Mock(return_value=None)
+    ):
+        yield
 
 
 @pytest.fixture
@@ -64,41 +83,23 @@ class TestAssetsRouter:
         response = client.get("/assets/invalid-uuid")
         assert response.status_code == 422
 
-    def test_get_asset_cache_hit_skips_repository(self, client, setup_asset):
-        """A positive record-cache hit must return the asset without querying the repository."""
-        underlying = Mock()
-        underlying.read.return_value = {
-            "found": True,
-            "asset": {
-                "id": str(setup_asset.id),
-                "user_id": str(setup_asset.user_id),
-                "name": setup_asset.name,
-                "filename": setup_asset.filename,
-                "mime_type": setup_asset.mime_type,
-                "size": setup_asset.size,
-                "labels": setup_asset.labels,
-                "state": setup_asset.state,
-                "state_message": setup_asset.state_message,
-                "created_at": setup_asset.created_at.isoformat(),
-                "updated_at": setup_asset.updated_at.isoformat(),
-                "human_readable_size": setup_asset.human_readable_size,
-            },
-        }
-        cache = AssetCache(underlying)
+    def test_get_asset_returns_processing_results(self, client, setup_asset, db):
+        """Polling clients read extracted_data and summary from GET /assets/{id}."""
+        setup_asset.state = "completed"
+        setup_asset.extracted_data = {"document_type": "passport"}
+        setup_asset.summary = {"text": "A passport.", "provider": "modela"}
+        db.commit()
 
-        client.app.dependency_overrides[get_asset_cache] = lambda: cache
-        try:
-            with patch.object(AssetRepository, "get_asset") as mock_get_asset:
-                response = client.get(f"/assets/{setup_asset.id}")
+        response = client.get(f"/assets/{setup_asset.id}")
 
-                assert response.status_code == 200
-                assert response.json()["id"] == str(setup_asset.id)
-                mock_get_asset.assert_not_called()
-        finally:
-            del client.app.dependency_overrides[get_asset_cache]
+        assert response.status_code == 200
+        data = response.json()
+        assert data["state"] == "completed"
+        assert data["extracted_data"] == {"document_type": "passport"}
+        assert data["summary"] == {"text": "A passport.", "provider": "modela"}
 
-    def test_get_asset_cache_miss_populates_record_cache(self, client, setup_asset):
-        """A cache miss for an existing asset must populate the record cache."""
+    def test_get_asset_never_writes_record_cache(self, client, setup_asset):
+        """Decrypted results must not be copied into Redis by the read path."""
         underlying = Mock()
         underlying.read.return_value = None
         cache = AssetCache(underlying)
@@ -108,30 +109,7 @@ class TestAssetsRouter:
             response = client.get(f"/assets/{setup_asset.id}")
 
             assert response.status_code == 200
-            underlying.write.assert_called_once()
-            key, value = underlying.write.call_args.args
-            assert key == f"record:{setup_asset.id}"
-            assert value["found"] is True
-            assert value["asset"]["id"] == str(setup_asset.id)
-            assert underlying.write.call_args.kwargs == {"ttl": 600}
-        finally:
-            del client.app.dependency_overrides[get_asset_cache]
-
-    def test_get_asset_cache_miss_not_found_populates_negative_entry(self, client):
-        """A cache miss for a nonexistent asset must cache the negative result."""
-        underlying = Mock()
-        underlying.read.return_value = None
-        cache = AssetCache(underlying)
-
-        client.app.dependency_overrides[get_asset_cache] = lambda: cache
-        try:
-            missing_id = uuid4()
-            response = client.get(f"/assets/{missing_id}")
-
-            assert response.status_code == 404
-            underlying.write.assert_called_once_with(
-                f"record:{missing_id}", {"found": False}, ttl=60
-            )
+            underlying.write.assert_not_called()
         finally:
             del client.app.dependency_overrides[get_asset_cache]
 
@@ -167,8 +145,8 @@ class TestAssetsRouter:
             response = client.delete(f"/assets/{setup_asset.id}")
 
             assert response.status_code == 200
-            underlying.delete.assert_any_call(str(setup_asset.id))
-            underlying.delete.assert_any_call(f"record:{setup_asset.id}")
+            underlying.delete.assert_any_call(f"v2:{setup_asset.id}")
+            underlying.delete.assert_any_call(f"record:v2:{setup_asset.id}")
         finally:
             del client.app.dependency_overrides[get_asset_cache]
 
@@ -185,14 +163,14 @@ class TestAssetsRouter:
         response = client.delete("/assets/invalid-uuid")
         assert response.status_code == 422  # Validation error for invalid UUID
 
-    @patch("httpx.AsyncClient.get")
+    @patch("httpx.Client.get")
     def test_create_asset_from_url_success(
         self, mock_get, client, mock_storage_factory
     ):
         """Test downloading an asset from URL successfully."""
         # Mock the HTTP response
-        mock_response = AsyncMock()
-        mock_response.raise_for_status = AsyncMock(return_value=None)
+        mock_response = Mock()
+        mock_response.raise_for_status = Mock(return_value=None)
         mock_response.content = b"fake file content"
         mock_response.headers = {
             "content-type": "image/png",
@@ -206,7 +184,9 @@ class TestAssetsRouter:
             "labels": {"source": "external", "category": "image"},
         }
 
-        response = client.post("/assets/from-url", json=request_data)
+        response = client.post(
+            "/assets/from-url", json={"project_id": "*", **request_data}
+        )
         assert response.status_code == 200
 
         data = response.json()
@@ -219,25 +199,27 @@ class TestAssetsRouter:
         assert data["labels"]["source"] == "external"
         assert data["labels"]["category"] == "image"
 
-    @patch("httpx.AsyncClient.get")
+    @patch("httpx.Client.get")
     def test_create_asset_from_url_invalid_url(self, mock_get, client):
         """Test downloading an asset with invalid URL."""
         request_data = {"url": "invalid-url", "name": "Test File"}
 
-        response = client.post("/assets/from-url", json=request_data)
+        response = client.post(
+            "/assets/from-url", json={"project_id": "*", **request_data}
+        )
         assert response.status_code == 400
         assert "Invalid URL format" in response.json()["detail"]
 
-    @patch("httpx.AsyncClient.get")
+    @patch("httpx.Client.get")
     def test_create_asset_from_url_http_error(self, mock_get, client):
         """Test downloading an asset when HTTP request fails."""
         # Mock HTTP error
-        mock_response = AsyncMock()
+        mock_response = Mock()
         mock_response.raise_for_status = Mock(
             side_effect=httpx.HTTPStatusError(
                 "404 Not Found",
-                request=AsyncMock(),
-                response=AsyncMock(status_code=404),
+                request=Mock(),
+                response=Mock(status_code=404),
             )
         )
         mock_get.return_value = mock_response
@@ -247,11 +229,13 @@ class TestAssetsRouter:
             "name": "Test File",
         }
 
-        response = client.post("/assets/from-url", json=request_data)
+        response = client.post(
+            "/assets/from-url", json={"project_id": "*", **request_data}
+        )
         assert response.status_code == 400
         assert "Failed to download file from URL: HTTP 404" in response.json()["detail"]
 
-    @patch("httpx.AsyncClient.get")
+    @patch("httpx.Client.get")
     def test_create_asset_from_url_network_error(self, mock_get, client):
         """Test downloading an asset when network request fails."""
         # Mock network error
@@ -262,28 +246,32 @@ class TestAssetsRouter:
             "name": "Test File",
         }
 
-        response = client.post("/assets/from-url", json=request_data)
+        response = client.post(
+            "/assets/from-url", json={"project_id": "*", **request_data}
+        )
         assert response.status_code == 400
         assert (
             "Failed to download file from URL: Connection failed"
             in response.json()["detail"]
         )
 
-    @patch("httpx.AsyncClient.get")
+    @patch("httpx.Client.get")
     def test_create_asset_from_url_minimal_request(
         self, mock_get, client, mock_storage_factory
     ):
         """Test downloading an asset with minimal request (only URL)."""
         # Mock the HTTP response
-        mock_response = AsyncMock()
-        mock_response.raise_for_status = AsyncMock(return_value=None)
+        mock_response = Mock()
+        mock_response.raise_for_status = Mock(return_value=None)
         mock_response.content = b"fake file content"
         mock_response.headers = {"content-type": "application/pdf"}
         mock_get.return_value = mock_response
 
         request_data = {"url": "https://www.hello.com/document.pdf"}
 
-        response = client.post("/assets/from-url", json=request_data)
+        response = client.post(
+            "/assets/from-url", json={"project_id": "*", **request_data}
+        )
         assert response.status_code == 200
 
         data = response.json()
@@ -402,7 +390,7 @@ class TestServeAssetRoute:
 
             assert response.status_code == 200
             underlying.write.assert_called_once_with(
-                str(setup_asset.id),
+                f"v2:{setup_asset.id}",
                 {
                     "found": True,
                     "mime_type": setup_asset.mime_type,
@@ -430,7 +418,7 @@ class TestServeAssetRoute:
 
             assert response.status_code == 404
             underlying.write.assert_called_once_with(
-                str(missing_id), {"found": False}, ttl=60
+                f"v2:{missing_id}", {"found": False}, ttl=60
             )
         finally:
             del client.app.dependency_overrides[get_asset_cache]
@@ -501,3 +489,89 @@ class TestServeAssetRoute:
 
         assert response.status_code == 502
         assert "cache-control" not in response.headers
+
+    @staticmethod
+    def _cache_with_filename(filename):
+        underlying = Mock()
+        underlying.read.return_value = {
+            "found": True,
+            "mime_type": "image/jpeg",
+            "filename": filename,
+        }
+        return AssetCache(underlying)
+
+    def test_serve_asset_s3_non_latin1_filename_returns_200(self, client, setup_asset):
+        """macOS uploads send accented names decomposed (n + U+0303); the
+        filename has no Latin-1 form and used to make the serve route 500."""
+        cache = self._cache_with_filename(NFD_FILENAME)
+        client.app.dependency_overrides[get_asset_cache] = lambda: cache
+        try:
+            response = self._serve_from_s3(client, setup_asset, 200, b"image bytes")
+        finally:
+            del client.app.dependency_overrides[get_asset_cache]
+
+        assert response.status_code == 200
+        assert response.content == b"image bytes"
+        assert response.headers["cache-control"] == (
+            "public, max-age=31536000, immutable"
+        )
+        assert response.headers["content-disposition"] == EXPECTED_DISPOSITION
+
+    def test_serve_asset_local_non_latin1_filename_returns_200(
+        self, client, setup_asset, tmp_path
+    ):
+        storage = LocalStorageBackend(storage_dir=tmp_path)
+        (storage.private_dir / str(setup_asset.id)).write_bytes(b"fake bytes")
+        cache = self._cache_with_filename(NFD_FILENAME)
+
+        client.app.dependency_overrides[get_storage_backend] = lambda: storage
+        client.app.dependency_overrides[get_asset_cache] = lambda: cache
+        try:
+            payload = self._sign(str(setup_asset.id))
+            response = client.get(f"/assets/serve/{payload}")
+        finally:
+            del client.app.dependency_overrides[get_storage_backend]
+            del client.app.dependency_overrides[get_asset_cache]
+
+        assert response.status_code == 200
+        assert response.content == b"fake bytes"
+        assert response.headers["content-disposition"] == EXPECTED_DISPOSITION
+        assert response.headers["cache-control"] == (
+            "public, max-age=31536000, immutable"
+        )
+
+    def test_serve_asset_s3_failure_before_response_closes_upstream(
+        self, client, setup_asset
+    ):
+        """If building the response fails, the upstream S3 request must not
+        have been left open."""
+        cache = self._cache_with_filename("photo.png")
+        client.app.dependency_overrides[get_asset_cache] = lambda: cache
+        clients = []
+        real_async_client = httpx.AsyncClient
+
+        def tracking_client():
+            c = real_async_client(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200))
+            )
+            clients.append(c)
+            return c
+
+        client.app.dependency_overrides[get_storage_backend] = MockStorageBackend
+        try:
+            with (
+                patch("app.routers.assets.httpx.AsyncClient", tracking_client),
+                patch(
+                    "app.routers.assets.content_disposition",
+                    side_effect=RuntimeError("boom"),
+                ),
+            ):
+                payload = self._sign(str(setup_asset.id))
+                response = client.get(f"/assets/serve/{payload}")
+        finally:
+            del client.app.dependency_overrides[get_storage_backend]
+            del client.app.dependency_overrides[get_asset_cache]
+
+        assert response.status_code == 500
+        assert "boom" not in response.text
+        assert all(c.is_closed for c in clients)
