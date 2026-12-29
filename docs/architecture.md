@@ -75,3 +75,17 @@ Both `StorageFactory` and `AnalysisFactory` hold a class-level `_instance`. Call
 An `AnalysisConfig` row in the database selects which analysis (and, separately, which summarization) provider to use for a given upload. Exactly one row must have `is_default=True` at all times — the repository enforces this invariant and raises `ValueError` (surfaced as HTTP 409) if a request would violate it.
 
 The `config_id` form field on `POST /assets` overrides the default for that specific upload. When omitted, the default config is used.
+
+## Listing and searching assets
+
+`GET /assets` and `POST /assets/search` require a `project_id` query parameter ([PRD 0006](prds/0006-account-scoped-document-authorization.md)):
+
+| `project_id` | Custos check | Returns |
+| --- | --- | --- |
+| A project UUID | `read` on `vaulta.asset` in that project | That project's assets |
+| `*` | `read` on `vaulta.asset` in the wildcard domain | Assets stored without a project, not every asset |
+| Missing | None | 400 |
+
+A denied check returns 403, and a Custos failure returns 503. The project filter runs in SQL, before pagination.
+
+`GET /assets/{id}` doesn't check the project yet; see [#126](https://github.com/tesserahq/vaulta/issues/126).

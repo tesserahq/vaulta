@@ -58,6 +58,11 @@ def get_storage_backend() -> StorageBackend:
 
 @router.get("", response_model=List[Asset])
 def get_all_assets(
+    request: Request,
+    project_id: Optional[str] = Query(
+        None,
+        description="Project UUID, or '*' for assets without a project (required)",
+    ),
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(
         100, ge=1, le=1000, description="Maximum number of records to return"
@@ -66,13 +71,22 @@ def get_all_assets(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Get all assets with pagination support.
+    Get a project's assets with pagination support.
 
-    Returns a paginated list of all assets in the system.
+    The caller needs `read` on `vaulta.asset` in the project. `project_id=*`
+    lists assets without a project and needs the grant on the wildcard domain.
     Use skip and limit parameters for pagination.
     """
+    project_scope = _authorize_listing(request, current_user, project_id)
     asset_repository = AssetRepository(db)
-    assets = asset_repository.search(query=AssetSearchQuery(skip=skip, limit=limit))
+    assets = asset_repository.search(
+        query=AssetSearchQuery(
+            project_id=project_scope,
+            global_scope=project_scope is None,
+            skip=skip,
+            limit=limit,
+        )
+    )
 
     return assets
 
@@ -273,7 +287,12 @@ class AssetQuery(BaseModel):
 
 @router.post("/search", response_model=List[Asset])
 def get_assets_by_labels(
+    request: Request,
     query: AssetQuery,
+    project_id: Optional[str] = Query(
+        None,
+        description="Project UUID, or '*' for assets without a project (required)",
+    ),
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(
         100, ge=1, le=1000, description="Maximum number of records to return"
@@ -282,7 +301,9 @@ def get_assets_by_labels(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Get assets based on query parameters.
+    Get a project's assets based on query parameters.
+
+    `project_id` is required and authorized as in `GET /assets`.
 
     The request body should contain search criteria.
     Currently supported criteria:
@@ -306,9 +327,16 @@ def get_assets_by_labels(
             status_code=400, detail="Labels must contain at least one key-value pair"
         )
 
+    project_scope = _authorize_listing(request, current_user, project_id)
     asset_repository = AssetRepository(db)
     assets = asset_repository.search(
-        query=AssetSearchQuery(labels=query.query.labels, skip=skip, limit=limit)
+        query=AssetSearchQuery(
+            project_id=project_scope,
+            global_scope=project_scope is None,
+            labels=query.query.labels,
+            skip=skip,
+            limit=limit,
+        )
     )
 
     return assets
@@ -516,6 +544,19 @@ def _validate_catalog(catalog: Any) -> None:
         )
 
 
+def _authorize_listing(
+    request: Request, current_user: User, project_id: Optional[str]
+) -> Optional[UUID]:
+    """Authorize reading a project's assets and return the scope to filter by.
+
+    None means the global scope (assets without a project), never "no filter".
+    """
+    project_scope = _parse_project_scope(project_id)
+    domain = GLOBAL_DOMAIN if project_scope is None else str(project_scope)
+    authorize_asset_action(request, UUID(str(current_user.id)), domain, "read")
+    return project_scope
+
+
 def _resolve_upload_scope(
     request: Request,
     current_user: User,
@@ -528,11 +569,6 @@ def _resolve_upload_scope(
     caller may create assets there; a Custos failure refuses the upload.
     Returns the owning project (None for global scope) and the access class.
     """
-    if project_id is None:
-        raise HTTPException(
-            status_code=400,
-            detail="project_id is required (use '*' for global scope)",
-        )
     project_scope = _parse_project_scope(project_id)
     classification = _parse_classification(visibility)
     user_id = UUID(str(current_user.id))
@@ -543,8 +579,16 @@ def _resolve_upload_scope(
     return project_scope, classification
 
 
-def _parse_project_scope(project_id: str) -> Optional[UUID]:
-    """Return the owning project for an upload; "*" (global scope) is None."""
+def _parse_project_scope(project_id: Optional[str]) -> Optional[UUID]:
+    """Return the project a request names; "*" (global scope) is None.
+
+    A missing project is refused rather than treated as "*".
+    """
+    if project_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="project_id is required (use '*' for global scope)",
+        )
     if project_id == "*":
         return None
     try:
