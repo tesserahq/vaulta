@@ -36,7 +36,7 @@ class AssetCreate(AssetBase):
     """Schema for creating a new asset."""
 
     project_id: UUID | None = None
-    """Owning project. None for global-scope (admin) uploads."""
+    """Owning project; absent for explicit personal/global and older unscoped rows."""
     classification: str = AssetClassification.PRIVATE.value
     """"private" or "shareable". Defaults to private (PRD 0006)."""
     scope: str | None = None

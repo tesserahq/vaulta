@@ -626,7 +626,8 @@ class AssetDownloadRequest(BaseModel):
         None, description="Owning project UUID, or '*' for global scope (required)"
     )
     scope: str | None = Field(
-        None, description="Explicit personal, project, or global scope"
+        None,
+        description="Explicit project or global scope; personal assets use direct upload",
     )
     visibility: Optional[str] = Field(
         None, description="'private' (default) or 'shareable'"

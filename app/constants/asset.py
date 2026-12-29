@@ -19,7 +19,7 @@ class AssetClassification(Enum):
     treated as shareable by the serve endpoint only.
     """
 
-    PRIVATE = "private"  # Requires an authorized project member to read
+    PRIVATE = "private"  # Intended for access within the asset's recorded scope
     SHAREABLE = "shareable"  # Intentionally reachable by signed serve URL
 
 
