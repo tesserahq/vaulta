@@ -9,6 +9,7 @@ from app.schemas.analysis_config import (
     AnalysisConfigResponse,
     AnalysisConfigUpdate,
 )
+from app.utils.provider_secrets import restore_secrets
 
 
 class UpdateAnalysisConfigCommand:
@@ -21,6 +22,14 @@ class UpdateAnalysisConfigCommand:
         self, record: AnalysisConfig, data: AnalysisConfigUpdate
     ) -> AnalysisConfigResponse:
         try:
+            if data.provider_params is not None:
+                data = data.model_copy(
+                    update={
+                        "provider_params": restore_secrets(
+                            data.provider_params, record.provider_params
+                        )
+                    }
+                )
             updated = self.analysis_config_repository.update(record.id, data)
             if not updated:
                 raise ResourceNotFoundError("AnalysisConfig not found")

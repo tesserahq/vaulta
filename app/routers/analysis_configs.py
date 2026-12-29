@@ -28,6 +28,7 @@ from app.schemas.analysis_config import (
     AnalysisProviderResponse,
 )
 from app.utils.auth import get_current_user
+from app.utils.provider_secrets import RedactedSecretError
 
 router = APIRouter(prefix="/analysis-configs", tags=["analysis-configs"])
 
@@ -88,7 +89,10 @@ def create_analysis_config(
     _authorized: bool = Depends(rbac["create"]),
 ):
     """Create a new analysis config."""
-    return CreateAnalysisConfigCommand(db).execute(data)
+    try:
+        return CreateAnalysisConfigCommand(db).execute(data)
+    except RedactedSecretError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.patch("/{config_id}", response_model=AnalysisConfigResponse)
@@ -102,6 +106,8 @@ def update_analysis_config(
     """Update an existing analysis config."""
     try:
         return UpdateAnalysisConfigCommand(db).execute(config, data)
+    except RedactedSecretError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
 

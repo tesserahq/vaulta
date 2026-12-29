@@ -82,3 +82,17 @@ Exactly one config must have `is_default=True` at all times. The repository enfo
 
 - [Analysis providers](../analysis/providers.md) — `textract`, `google_dai`, `claude` keys.
 - [Modela](../modela.md) — `model` and `catalog`.
+
+### Secrets are write-only
+
+Responses never contain credentials. The value of any key that names a secret (such as `api_key`, `aws_access_key_id`, or `aws_secret_access_key`) is returned as `"[redacted]"`. Other keys, including `credentials_path`, are returned as stored.
+
+`PATCH` replaces the whole `provider_params` object, so secrets follow these rules:
+
+| Sent in `provider_params` | Result |
+|---|---|
+| `"api_key": "[redacted]"` | The stored secret is kept. |
+| `"api_key": "sk-new"` | The secret is replaced. |
+| `api_key` missing | The secret is removed. |
+
+This lets a client read a config, edit it, and send it back without losing credentials. Sending the placeholder when no secret is stored under that key, including on create, returns `400`.
