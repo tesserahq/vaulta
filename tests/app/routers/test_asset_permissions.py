@@ -248,3 +248,28 @@ def test_personal_scope_cannot_override_project(client, custos):
     )
     assert response.status_code == 400
     custos.authorize.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["extract_data", "summarize"])
+def test_personal_upload_does_not_invoke_wildcard_processing(
+    client, db, custos, operation
+):
+    response = client.post(
+        "/assets",
+        files={"file": ("doc.pdf", b"document", "application/pdf")},
+        data={"scope": "personal", operation: "true"},
+    )
+    assert response.status_code == 400
+    assert db.query(Asset).count() == 0
+    custos.authorize.assert_not_called()
+
+
+def test_personal_scope_does_not_grant_url_import(client, custos):
+    with patch("app.routers.assets.httpx.Client.get") as download:
+        response = client.post(
+            "/assets/from-url",
+            json={"scope": "personal", "url": "https://example.invalid/avatar.png"},
+        )
+    assert response.status_code == 400
+    download.assert_not_called()
+    custos.authorize.assert_not_called()

@@ -60,6 +60,9 @@ from the authenticated caller; `labels.user_id` never selects an owner.
 - Personal owners may explicitly publish their own asset with
   `visibility=shareable`, for example for profile-image display. Project/global
   publication still needs its separate Custos `publish` action.
+- Personal uploads in this release accept direct multipart files only. URL import
+  and document processing retain their project/global permission contracts; a
+  personal owner must not accidentally invoke those services with wildcard scope.
 
 ## Consumer responsibilities
 

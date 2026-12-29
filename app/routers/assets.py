@@ -464,6 +464,8 @@ def upload_asset_endpoint(
                 status_code=400, detail=f"Error parsing labels: {str(e)}"
             )
 
+    if scope == AssetScope.PERSONAL and (extract_data or summarize):
+        raise HTTPException(400, "Personal assets do not support document processing")
     extraction_override = _parse_extraction_override(provider, provider_params)
 
     storage = StorageFactory.get_backend()
@@ -663,6 +665,8 @@ def create_asset_from_url(
     }
     ```
     """
+    if request.scope == AssetScope.PERSONAL:
+        raise HTTPException(400, "Personal assets must be uploaded directly")
     # Scope is checked before the download's broad exception handler below, which
     # would otherwise turn an authorization failure into a 500.
     project_scope, classification, access_scope = _resolve_upload_scope(
