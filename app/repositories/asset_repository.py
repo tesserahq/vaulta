@@ -54,6 +54,8 @@ class AssetRepository:
 
         Args:
             query: AssetSearchQuery object containing search parameters
+                - project_id: Optional UUID to filter by owning project
+                - global_scope: Only assets without a project
                 - user_id: Optional UUID to filter by asset owner
                 - labels: Optional dictionary of labels to match
                 - state: Optional state to filter by
@@ -64,6 +66,12 @@ class AssetRepository:
             List[Asset]: List of assets matching the search criteria
         """
         db_query = self.db.query(Asset)
+
+        # Apply project scope if provided
+        if query.global_scope:
+            db_query = db_query.filter(Asset.project_id.is_(None))
+        elif query.project_id:
+            db_query = db_query.filter(Asset.project_id == query.project_id)
 
         # Apply user_id filter if provided
         if query.user_id:

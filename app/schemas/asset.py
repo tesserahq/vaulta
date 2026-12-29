@@ -138,6 +138,10 @@ class AssetSearchQuery(BaseModel):
 
     user_id: Optional[UUID] = None
     """Optional user ID to filter files by owner."""
+    project_id: Optional[UUID] = None
+    """Optional project to filter by."""
+    global_scope: bool = False
+    """Only assets without a project. Takes precedence over project_id."""
     labels: Optional[Dict[str, Any]] = None
     """Optional dictionary of labels to filter by."""
     state: Optional[str] = None

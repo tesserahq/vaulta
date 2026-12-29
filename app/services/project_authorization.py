@@ -1,9 +1,9 @@
-"""Custos checks for project-scoped asset uploads (PRD 0006).
+"""Custos checks for project-scoped asset uploads and listings (PRD 0006).
 
 An upload may only attach an asset to a project the caller can create assets in.
 The global scope ("*", stored as NULL) is a Custos check on the wildcard domain,
 which only administrators hold. Failures close the request: if Custos cannot answer,
-the upload is refused rather than accepted without a check.
+the request is refused rather than accepted without a check.
 """
 
 from uuid import UUID
@@ -22,7 +22,8 @@ def authorize_asset_action(
     """Raise 403 unless Custos allows the caller to ``action`` assets in ``domain``.
 
     ``create`` covers uploads. ``publish`` covers shareable media, which is reachable
-    without login, so it is a separate grant (PRD 0006).
+    without login, so it is a separate grant (PRD 0006). ``read`` covers listing and
+    label search.
     """
     settings = get_settings()
     if not settings.custos_api_url:
@@ -49,5 +50,5 @@ def authorize_asset_action(
     if not response.allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to upload to this project",
+            detail="Not authorized for this project",
         )
