@@ -9,7 +9,12 @@ from app.storage.local import LocalStorageBackend
 from uuid import UUID
 from sqlalchemy.orm import Session
 from app.cache.asset_cache import AssetCache
-from app.constants.asset import AssetClassification
+from app.constants.asset import AssetClassification, AssetScope
+from app.services.asset_authorization import (
+    collection_query,
+    get_authorized_asset,
+    private_metadata_response,
+)
 from app.services.project_authorization import GLOBAL_DOMAIN, authorize_asset_action
 from app.commands.assets.delete_asset_command import DeleteAssetCommand
 from app.db import get_db
@@ -17,7 +22,6 @@ from app.services.asset_lookup import get_asset_for_serving
 from app.services.asset_upload import ProcessingRequest, upload_asset
 from app.schemas.asset import (
     AssetDetail,
-    AssetSearchQuery,
     AssetUploadResponse,
     Asset,
 )
@@ -38,7 +42,6 @@ from app.utils.auth import get_current_user
 from app.utils.content_disposition import content_disposition
 from app.utils.token_utils import verify_signed_url
 from app.routers.utils.dependencies import (
-    get_asset_by_id,
     get_asset_cache,
     get_validated_file,
     resolve_analysis_config,
@@ -56,34 +59,48 @@ def get_storage_backend() -> StorageBackend:
     return StorageFactory.get_backend()
 
 
-@router.get("", response_model=List[Asset])
+@router.get(
+    "", response_model=List[Asset], dependencies=[Depends(private_metadata_response)]
+)
 def get_all_assets(
+    request: Request,
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(
         100, ge=1, le=1000, description="Maximum number of records to return"
     ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    project_id: str | None = Query(None),
+    scope: str | None = Query(None),
 ):
     """
     Get all assets with pagination support.
 
-    Returns a paginated list of all assets in the system.
+    Returns a paginated list in the explicitly authorized scope.
     Use skip and limit parameters for pagination.
     """
     asset_repository = AssetRepository(db)
-    assets = asset_repository.search(query=AssetSearchQuery(skip=skip, limit=limit))
+    assets = asset_repository.search(
+        query=collection_query(
+            request, current_user, project_id, scope, skip=skip, limit=limit
+        )
+    )
 
     return assets
 
 
-@router.get("/{asset_id}", response_model=AssetDetail)
+@router.get(
+    "/{asset_id}",
+    response_model=AssetDetail,
+    dependencies=[Depends(private_metadata_response)],
+)
 def get_asset(
+    request: Request,
     asset_id: UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Get a specific asset by UUID, including extracted_data and summary.
+    """Get an authorized asset, including extracted_data and summary.
 
     Uploads that ask for extraction or a summary return in `processing`; poll
     this endpoint until `state` is `completed` or `processing_failed`.
@@ -91,10 +108,7 @@ def get_asset(
     Reads Postgres directly rather than through the record cache, so the
     decrypted extraction and summary are never written to Redis.
     """
-    asset = AssetRepository(db).get_asset(asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
-    return asset
+    return get_authorized_asset(request, db, current_user, asset_id)
 
 
 def _load_serving_metadata(asset_uuid: UUID, db: Session, cache: AssetCache):
@@ -271,8 +285,13 @@ class AssetQuery(BaseModel):
     query: AssetLabels
 
 
-@router.post("/search", response_model=List[Asset])
+@router.post(
+    "/search",
+    response_model=List[Asset],
+    dependencies=[Depends(private_metadata_response)],
+)
 def get_assets_by_labels(
+    request: Request,
     query: AssetQuery,
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(
@@ -280,6 +299,8 @@ def get_assets_by_labels(
     ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    project_id: str | None = Query(None),
+    scope: str | None = Query(None),
 ):
     """
     Get assets based on query parameters.
@@ -308,7 +329,15 @@ def get_assets_by_labels(
 
     asset_repository = AssetRepository(db)
     assets = asset_repository.search(
-        query=AssetSearchQuery(labels=query.query.labels, skip=skip, limit=limit)
+        query=collection_query(
+            request,
+            current_user,
+            project_id,
+            scope,
+            labels=query.query.labels,
+            skip=skip,
+            limit=limit,
+        )
     )
 
     return assets
@@ -340,6 +369,10 @@ def upload_asset_endpoint(
     ),
     summarize: bool = Form(False),
     project_id: Optional[str] = Form(None),
+    scope: str | None = Form(
+        None,
+        description="Use personal for an explicitly user-owned asset without a project.",
+    ),
     visibility: Optional[str] = Form(
         None,
         description=(
@@ -452,8 +485,8 @@ def upload_asset_endpoint(
         ),
     )
 
-    project_scope, classification = _resolve_upload_scope(
-        request, current_user, project_id, visibility
+    project_scope, classification, access_scope = _resolve_upload_scope(
+        request, current_user, project_id, visibility, scope
     )
 
     return upload_asset(
@@ -467,6 +500,7 @@ def upload_asset_endpoint(
         expires_in=expires_in,
         project_id=project_scope,
         classification=classification,
+        scope=access_scope,
     )
 
 
@@ -521,26 +555,38 @@ def _resolve_upload_scope(
     current_user: User,
     project_id: Optional[str],
     visibility: Optional[str],
-) -> tuple[Optional[UUID], str]:
+    scope: str | None = None,
+) -> tuple[Optional[UUID], str, str]:
     """Validate and authorize where an upload goes (PRD 0006).
 
-    Every upload names a project, or "*" for global scope. Custos decides whether the
-    caller may create assets there; a Custos failure refuses the upload.
-    Returns the owning project (None for global scope) and the access class.
+    Personal scope explicitly binds ownership to the authenticated uploader.
+    Otherwise every upload names a project, or "*" for global scope, and Custos
+    authorizes creation/publication. Return project, classification, and scope.
     """
+    classification = _parse_classification(visibility)
+    if scope == AssetScope.PERSONAL:
+        if project_id is not None:
+            raise HTTPException(400, "Personal assets cannot have a project_id")
+        # Authenticated owners explicitly create/publish their personal assets.
+        # Ownership is assigned server-side; labels cannot select another owner.
+        return None, classification, AssetScope.PERSONAL.value
+    if scope not in (None, AssetScope.PROJECT, AssetScope.GLOBAL):
+        raise HTTPException(400, "scope must be personal, project, or global")
     if project_id is None:
         raise HTTPException(
             status_code=400,
             detail="project_id is required (use '*' for global scope)",
         )
     project_scope = _parse_project_scope(project_id)
-    classification = _parse_classification(visibility)
+    access_scope = AssetScope.GLOBAL if project_scope is None else AssetScope.PROJECT
+    if scope is not None and scope != access_scope:
+        raise HTTPException(400, "scope does not match project_id")
     user_id = UUID(str(current_user.id))
     domain = GLOBAL_DOMAIN if project_scope is None else str(project_scope)
     authorize_asset_action(request, user_id, domain, "create")
     if classification == AssetClassification.SHAREABLE.value:
         authorize_asset_action(request, user_id, domain, "publish")
-    return project_scope, classification
+    return project_scope, classification, access_scope.value
 
 
 def _parse_project_scope(project_id: str) -> Optional[UUID]:
@@ -576,6 +622,9 @@ class AssetDownloadRequest(BaseModel):
     )
     project_id: Optional[str] = Field(
         None, description="Owning project UUID, or '*' for global scope (required)"
+    )
+    scope: str | None = Field(
+        None, description="Explicit personal, project, or global scope"
     )
     visibility: Optional[str] = Field(
         None, description="'private' (default) or 'shareable'"
@@ -616,8 +665,12 @@ def create_asset_from_url(
     """
     # Scope is checked before the download's broad exception handler below, which
     # would otherwise turn an authorization failure into a 500.
-    project_scope, classification = _resolve_upload_scope(
-        http_request, current_user, request.project_id, request.visibility
+    project_scope, classification, access_scope = _resolve_upload_scope(
+        http_request,
+        current_user,
+        request.project_id,
+        request.visibility,
+        request.scope,
     )
 
     # Validate URL
@@ -724,6 +777,7 @@ def create_asset_from_url(
                 labels=request.labels,
                 project_id=project_scope,
                 classification=classification,
+                scope=access_scope,
             )
 
     except httpx.HTTPStatusError as e:
@@ -743,7 +797,8 @@ def create_asset_from_url(
 
 @router.delete("/{asset_id}", response_model=MessageResponse)
 def delete_asset(
-    asset: Asset = Depends(get_asset_by_id),
+    request: Request,
+    asset_id: UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     cache: AssetCache = Depends(get_asset_cache),
@@ -751,13 +806,10 @@ def delete_asset(
     """
     Delete an asset by ID.
 
-    The asset must exist and belong to the current user.
+    The caller needs delete access in the asset's authoritative scope.
     Returns a success message with consistent response format.
     """
-    if asset.user_id != current_user.id:
-        raise HTTPException(
-            status_code=403, detail="Not authorized to delete this asset"
-        )
+    asset = get_authorized_asset(request, db, current_user, asset_id, "delete")
 
     success = DeleteAssetCommand(db, cache=cache).execute(asset.id)
     if not success:

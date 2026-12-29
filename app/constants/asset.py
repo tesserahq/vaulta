@@ -21,3 +21,12 @@ class AssetClassification(Enum):
 
     PRIVATE = "private"  # Requires an authorized project member to read
     SHAREABLE = "shareable"  # Intentionally reachable by signed serve URL
+
+
+class AssetScope(str, Enum):
+    """Metadata scope; legacy is read-only compatibility."""
+
+    PROJECT = "project"
+    PERSONAL = "personal"
+    GLOBAL = "global"
+    LEGACY = "legacy"

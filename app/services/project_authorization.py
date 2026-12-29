@@ -17,7 +17,12 @@ GLOBAL_DOMAIN = "*"
 
 
 def authorize_asset_action(
-    request: Request, user_id: UUID, domain: str, action: str
+    request: Request,
+    user_id: UUID,
+    domain: str,
+    action: str,
+    *,
+    resource: str = ASSET_RESOURCE,
 ) -> None:
     """Raise 403 unless Custos allows the caller to ``action`` assets in ``domain``.
 
@@ -37,7 +42,7 @@ def authorize_asset_action(
         response = custos.authorize(
             user_id=str(user_id),
             action=action,
-            resource=ASSET_RESOURCE,
+            resource=resource,
             domain=domain,
         )
     except Exception:  # noqa: BLE001 - any Custos failure must fail closed
@@ -49,5 +54,5 @@ def authorize_asset_action(
     if not response.allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to upload to this project",
+            detail="Access denied",
         )

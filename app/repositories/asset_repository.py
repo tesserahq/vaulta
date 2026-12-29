@@ -3,6 +3,8 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 from app.models.asset import Asset
 from app.schemas.asset import AssetCreate, AssetUpdate, AssetSearchQuery
+from app.constants.asset import AssetScope
+from sqlalchemy import or_
 
 
 class AssetRepository:
@@ -64,6 +66,25 @@ class AssetRepository:
             List[Asset]: List of assets matching the search criteria
         """
         db_query = self.db.query(Asset)
+
+        # External reads supply a scope; apply it in SQL before pagination.
+        if query.scope == AssetScope.PROJECT:
+            db_query = db_query.filter(
+                Asset.project_id == query.project_id,
+                or_(Asset.scope.is_(None), Asset.scope == AssetScope.PROJECT),
+            )
+        elif query.scope == AssetScope.PERSONAL:
+            db_query = db_query.filter(
+                Asset.project_id.is_(None), Asset.scope == AssetScope.PERSONAL
+            )
+        elif query.scope == AssetScope.GLOBAL:
+            db_query = db_query.filter(
+                Asset.project_id.is_(None), Asset.scope == AssetScope.GLOBAL
+            )
+        elif query.scope == AssetScope.LEGACY:
+            db_query = db_query.filter(
+                Asset.project_id.is_(None), Asset.scope.is_(None)
+            )
 
         # Apply user_id filter if provided
         if query.user_id:

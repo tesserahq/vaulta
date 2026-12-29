@@ -4,6 +4,7 @@ site_description: Asset management service — internal engineering reference
 nav:
   - Home: index.md
   - Architecture: architecture.md
+  - Asset Authorization: asset_authorization.md
   - Analysis:
     - Overview: analysis/index.md
     - Providers: analysis/providers.md

@@ -83,6 +83,7 @@ def upload_asset(
     expires_in: Optional[int] = None,
     project_id: Optional[UUID] = None,
     classification: str = AssetClassification.PRIVATE.value,
+    scope: str | None = None,
 ) -> AssetUploadResponse:
     asset_repository = AssetRepository(db)
     create_command = CreateAssetCommand(db)
@@ -105,6 +106,7 @@ def upload_asset(
         state_message="Asset record created, waiting for upload",
         project_id=project_id,
         classification=classification,
+        scope=scope,
     )
     asset = create_command.execute(asset_data, user_id)
 

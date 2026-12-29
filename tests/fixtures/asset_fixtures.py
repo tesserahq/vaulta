@@ -13,6 +13,7 @@ def test_asset(db, test_user):
         "mime_type": "application/pdf",
         "size": 1024,  # 1KB
         "user_id": test_user.id,
+        "scope": "personal",
         "labels": {"category": "test", "type": "pdf"},
         "state": AssetState.PENDING.value,
         "state_message": "Asset processed successfully",
@@ -35,6 +36,7 @@ def setup_asset(db, setup_user):
         "mime_type": "application/pdf",
         "size": 2048,  # 2KB
         "user_id": setup_user.id,
+        "scope": "personal",
         "labels": {"category": "setup", "type": "pdf"},
         "state": AssetState.PENDING.value,
         "state_message": "File processed successfully",
@@ -57,6 +59,7 @@ def setup_another_asset(db, setup_another_user):
         "mime_type": "application/pdf",
         "size": 3072,  # 3KB
         "user_id": setup_another_user.id,
+        "scope": "personal",
         "labels": {"category": "another", "type": "pdf"},
         "state": AssetState.PENDING.value,
         "state_message": "File processed successfully",

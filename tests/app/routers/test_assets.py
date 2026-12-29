@@ -45,6 +45,22 @@ def allow_custos_asset_create():
         yield
 
 
+@pytest.fixture(autouse=True)
+def external_asset_dependencies():
+    """Mock external Custos/cache; keep the database real."""
+    underlying = Mock()
+    underlying.read.return_value = None
+    with (
+        patch("app.services.project_authorization.CustosClient") as custos,
+        patch(
+            "app.cache.factory.AssetCacheFactory.get_cache",
+            return_value=AssetCache(underlying),
+        ),
+    ):
+        custos.return_value.authorize.return_value.allowed = False
+        yield
+
+
 @pytest.fixture
 def mock_storage_factory():
     backend = MockStorageBackend()
@@ -69,6 +85,17 @@ class TestAssetsRouter:
         assert data["labels"] == setup_asset.labels
         assert data["state"] == setup_asset.state
         assert data["state_message"] == setup_asset.state_message
+
+    def test_get_asset_not_authorized(self, client, setup_another_asset, db):
+        """Another user's metadata and processing results must not be exposed."""
+        setup_another_asset.extracted_data = {"document_type": "passport"}
+        setup_another_asset.summary = {"text": "A private passport."}
+        db.commit()
+
+        response = client.get(f"/assets/{setup_another_asset.id}")
+
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Asset not found"}
 
     def test_get_asset_not_found(self, client):
         """Test retrieving a non-existent asset returns 404."""
@@ -155,8 +182,8 @@ class TestAssetsRouter:
         asset_id = setup_another_asset.id
 
         response = client.delete(f"/assets/{asset_id}")
-        assert response.status_code == 403
-        assert "Not authorized to delete this asset" in response.json()["detail"]
+        assert response.status_code == 404
+        assert "Asset not found" in response.json()["detail"]
 
     def test_delete_asset_invalid_uuid(self, client):
         """Test deleting an asset with invalid UUID format."""

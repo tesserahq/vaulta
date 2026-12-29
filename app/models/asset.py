@@ -23,7 +23,7 @@ class Asset(Base, TimestampMixin):
     size = Column(Integer, nullable=False)  # Asset size in bytes
     user_id = Column(
         UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
-    )  # Uploader of the asset (audit only; not the authorization boundary)
+    )  # Uploader; owner only when scope is explicitly "personal".
     project_id = Column(
         UUID(as_uuid=True), nullable=True, index=True
     )  # Owning project; NULL for global-scope (admin) and legacy assets
@@ -31,6 +31,7 @@ class Asset(Base, TimestampMixin):
         String, nullable=True
     )  # "private" or "shareable"; NULL means legacy (PRD 0006)
     labels = Column(JSONB, default=dict, nullable=False)  # Dictionary of labels
+    scope = Column(String, nullable=True)  # Explicit personal/project/global scope
     state = Column(String, nullable=False)  # Asset state
     state_message = Column(
         String, nullable=True

@@ -35,10 +35,11 @@ class AssetBase(BaseModel):
 class AssetCreate(AssetBase):
     """Schema for creating a new asset."""
 
-    project_id: Optional[UUID] = None
+    project_id: UUID | None = None
     """Owning project. None for global-scope (admin) uploads."""
     classification: str = AssetClassification.PRIVATE.value
     """"private" or "shareable". Defaults to private (PRD 0006)."""
+    scope: str | None = None
 
 
 class AssetUpdate(BaseModel):
@@ -73,8 +74,11 @@ class AssetInDB(AssetBase):
 
     id: UUID
     """Unique identifier for the file."""
-    user_id: UUID
-    """ID of the user who owns the file."""
+    user_id: UUID | None
+    """Uploader; owner only for explicitly personal assets."""
+    project_id: UUID | None = None
+    classification: str | None = None
+    scope: str | None = None
     created_at: datetime
     """Timestamp when the file was created."""
     updated_at: datetime
@@ -136,8 +140,10 @@ class AssetUploadResponse(BaseModel):
 class AssetSearchQuery(BaseModel):
     """Schema for file search queries."""
 
-    user_id: Optional[UUID] = None
+    user_id: UUID | None = None
     """Optional user ID to filter files by owner."""
+    project_id: UUID | None = None
+    scope: str | None = None
     labels: Optional[Dict[str, Any]] = None
     """Optional dictionary of labels to filter by."""
     state: Optional[str] = None
