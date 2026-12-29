@@ -81,4 +81,4 @@ Exactly one config must have `is_default=True` at all times. The repository enfo
 `provider_params` overrides env-var settings for a specific config. See each provider's documentation for the keys it supports:
 
 - [Analysis providers](../analysis/providers.md) — `textract`, `google_dai`, `claude` keys.
-- [Modela](../modela.md) — no `provider_params`; Modela config is fully env-var driven.
+- [Modela](../modela.md) — `model` and `catalog`.

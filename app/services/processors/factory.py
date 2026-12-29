@@ -47,7 +47,10 @@ def build_processors(
         }
         if extraction_provider == AnalysisProvider.MODELA:
             processors.append(
-                ModelaAnalysisProcessor(model=modela_model(extraction_params))
+                ModelaAnalysisProcessor(
+                    model=modela_model(extraction_params),
+                    catalog=extraction_params.get("catalog"),
+                )
             )
         else:
             from app.services.analysis.factory import AnalysisFactory

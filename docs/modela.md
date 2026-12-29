@@ -57,6 +57,32 @@ curl -X POST http://localhost:8000/assets \
 
 The processor calls `ModelaClient.scan_file(file_url, mime_type, project_id)`. Modela fetches the file from `file_url` (the presigned S3 URL or local serve URL). The response's `.data` dict is stored directly as `asset.extracted_data`.
 
+### Choosing the scan and its document types
+
+An `AnalysisConfig`'s `provider_params`, or an upload's `provider_params` form field merged over them, accept:
+
+| Key | Description |
+|---|---|
+| `model` | Modela ModelConfig slug, e.g. `will-scan`. Without it Modela uses its default scan config. |
+| `catalog` | The document types to choose from, for one country. |
+
+```json
+{
+  "catalog": {
+    "country": "ES",
+    "types": [
+      {
+        "key": "es.vehicle.itv_card",
+        "label": "Tarjeta ITV",
+        "fields": ["license_plate", "valid_until"]
+      }
+    ]
+  }
+}
+```
+
+With a catalog, `extracted_data.document_type` is one of its keys, a new key Modela proposes (described in `extracted_data.proposed_type`), or `other`. An upload with a malformed catalog is refused with a 400. See [Modela's guide](https://github.com/tesserahq/modela/blob/main/docs/guides/document-types.md) for the limits.
+
 ## Summarization via Modela
 
 Set `summarization_provider="modela"` on an `AnalysisConfig` and upload with `summarize=true`:

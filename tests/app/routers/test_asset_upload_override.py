@@ -1,5 +1,6 @@
 """The upload's extraction override: `provider` and `provider_params` form fields."""
 
+import json
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -48,4 +49,40 @@ def test_unknown_provider_is_rejected(client, authorize_mock):
 
     assert response.status_code == 400
     assert "Unknown provider" in response.json()["detail"]
+    authorize_mock.assert_not_called()
+
+
+CATALOG = {
+    "country": "ES",
+    "types": [{"key": "es.vehicle.itv_card", "label": "Tarjeta ITV", "fields": []}],
+}
+
+
+@pytest.mark.parametrize("catalog", [CATALOG, None])
+def test_a_valid_or_null_catalog_passes_validation(client, authorize_mock, catalog):
+    response = _upload(
+        client, provider="modela", provider_params=json.dumps({"catalog": catalog})
+    )
+
+    assert response.status_code == 403
+    authorize_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "catalog, path",
+    [
+        ({"country": "Spain"}, "catalog.country"),
+        (
+            {"country": "ES", "types": [{"key": "ITV card", "label": "ITV"}]},
+            "catalog.types.0.key",
+        ),
+        ([], "catalog"),
+        ("ES", "catalog"),
+    ],
+)
+def test_a_malformed_catalog_is_rejected(client, authorize_mock, catalog, path):
+    response = _upload(client, provider_params=json.dumps({"catalog": catalog}))
+
+    assert response.status_code == 400
+    assert f"provider_params.{path} is invalid" in response.json()["detail"]
     authorize_mock.assert_not_called()
