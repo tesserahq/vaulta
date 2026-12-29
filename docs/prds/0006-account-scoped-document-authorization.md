@@ -1,10 +1,10 @@
 # Project scoped document authorization
 
-Status: Draft for review  
+Status: Historical design proposal; the [asset metadata authorization contract](../asset_authorization.md) supersedes the metadata portions of this draft.
 Date: 19 October 2026  
 Related issues: [Vaulta 126](https://github.com/tesserahq/vaulta/issues/126) and [Vaulta 48](https://github.com/tesserahq/vaulta/issues/48)
 
-**Terminology:** A *project* is the unit that owns data and permissions across the Tessera platform, identified by `project_id`. Each consuming product may use its own name for it (Linden calls it an account). This PRD uses `project` and `project_id`, matching eventa and the other Tessera services. Vaulta is a framework service and must not assume any one product's model. [Linden as the first consumer](#appendix-a-first-consumer-linden) is described in an appendix.
+**Terminology:** A *project* is the unit that owns data and permissions across the Tessera platform, identified by `project_id`. Each consuming product may use its own name for it (for example, a consuming application may call it an account). This PRD uses `project` and `project_id`, matching eventa and the other Tessera services. Vaulta is a framework service and must not assume any one product's model.
 
 ## Problem Statement
 
@@ -74,7 +74,7 @@ These rules are proposed requirements for review. Exact Custos role names and th
 | Revocation | Removing membership denies the next request | Does not revoke the URL; it works until expiry |
 | Typical use | Passports, wills, scanned documents | Email images already sent to recipients |
 - Project affiliation must come from authenticated, validated context. A caller may name a `project_id`, but the name only counts once Custos has authorized the caller for that project. A label or free-form identifier is not proof of authorization. The existing `project_id` upload form field is currently forwarded only to Modela processors and is not stored on the asset; in the new model it is persisted as the authoritative scope. Apply this to every asset-creating route, including `POST /assets/from-url`.
-- Custos domains use the bare project ID, as eventa does (`authorize` with a `domain_resolver` that returns `project_id`). Vaulta is shared by several Tessera products (for example Linden, looply, and sendly), each with its own projects. `project_id` is the only tenancy boundary: a user or service can reach only the projects its Custos membership or grant allows, whichever client it authenticates through. Assets do not store an application.
+- Custos domains use the bare project ID, as eventa does (`authorize` with a `domain_resolver` that returns `project_id`). Vaulta is shared by several Tessera products (each with independent consuming applications), each with its own projects. `project_id` is the only tenancy boundary: a user or service can reach only the projects its Custos membership or grant allows, whichever client it authenticates through. Assets do not store an application.
 - Service identities (M2M) are authorized by explicit Custos grants for the projects they may access. Record the calling client (the token's `azp`, or `sub` for client-credentials tokens) in the audit log for every access, not on the asset.
 - `project_id` is required on every upload except for Tessera administrators. An upload without `project_id` is rejected with 400 for everyone else. Administrators pass `project_id=*` to act at the global scope. The `*` is a request marker, not a stored value: it is authorized by a Custos check on the wildcard domain, which only administrators hold, and the asset is stored with `project_id` NULL. The wildcard is never a silent default.
 - Today the upload form defaults `project_id` to `"*"` (`app/routers/assets.py`), and the RBAC resolver defaults to `"*"` when the query parameter is missing (`app/auth/rbac.py`). Both defaults must go, so that a missing project fails with 400 and only an explicit, authorized `*` reaches the global scope.
@@ -188,25 +188,19 @@ Review decisions before implementation:
 - Confirm how existing shareable media will be identified without changing existing links. The proposed default treats all legacy rows as shareable on `/assets/serve`.
 - Decide, per consuming product, whether its avatar-style images are private or shareable. If private, accept the `no-store` streaming cost or approve a short private cache for that image class.
 
-## Appendix A: First consumer (Linden)
+## Consumer integration checklist
 
-Linden is the first product to adopt this design. Its requirements are the reference inventory, not the design's boundary.
+Each consuming API inventories its own asset-bearing fields privately. The
+framework contract must not encode a consumer's product name, resource schema,
+commands, or business ownership model.
 
-- **Project mapping:** a Linden account is a project. Linden resolves each document's project from its business entity.
-- **Automatic avatar import:** `CreateAccountCommand._get_avatar_resource` imports the identity avatar through `POST /assets/from-url` using an M2M token with no project context, and Linden signs serve URLs for it. This call must carry project context going forward. Existing avatar assets are legacy rows; Linden decides whether to keep them shareable or assign their project through its person→project mapping. They are identified through Linden's `avatar` fields, not guessed from Vaulta data.
-- **Deletion:** linden-portal calls `DELETE /assets/{id}` on Vaulta directly with the user token. Vaulta checks the user's delete permission, but Linden's business rows aren't updated, so they can end up referencing deleted assets. Linden must handle that reference (see Further Notes).
-- **Attachment inventory:** each field below currently mints a signed serve URL through `get_signed_url_if_exists` during serialization, and each must validate project and eligibility on create and replace.
-
-| Linden schema | Asset field(s) | Proposed classification |
-| --- | --- | --- |
-| `resource_file` | `resource_id` | Private |
-| `will` | `document_file_id` | Private |
-| `passport` | `front_image`, `back_image` | Private |
-| `drivers_license` | `front_image`, `back_image` | Private |
-| `birth_certificate` | `front_image`, `back_image` | Private |
-| `social_security_number` | `front_image`, `back_image` | Private |
-| `vehicle` | `photo_asset_id` | Private |
-| `real_estate` | `photo_asset_id` | Private |
-| `person`, `contact`, `pet` | `avatar` | Review decision (see Further Notes) |
-
-- **Other shareable-media producers:** looply-portal and sendly-portal, which are other Tessera products, upload email images to `POST /assets` with `expires_in`, no visibility flag, and no `project_id` today. They must send `visibility=shareable` before enforcement, and they still send no `project_id`. Without a project, their uploads need the administrator wildcard grant described in the asset scope rules; otherwise they must send a `project_id`.
+- Resolve each asset reference's project from the consuming API's authoritative
+  records; validate source access and scope at creation and replacement.
+- Distinguish profile/personal media, account/project documents, explicitly
+  published display media, and external share grants.
+- Classify older assets only through a reviewed consumer-specific mapping; never
+  infer project ownership from free-form labels or an uploader alone.
+- Provision user/service grants, update callers, and coordinate deployment before
+  enforcing the metadata contract.
+- Preserve existing published media links while separately implementing private
+  delivery and event-driven share-grant revocation.

@@ -1,8 +1,10 @@
 ## Problem Statement
 
-When a service needs metadata for a page of assets (e.g. linden-api rendering a page of resource files, each backed by a Vaulta asset), it currently has no way to ask Vaulta for more than one asset at a time. The only read path is `GET /assets/{asset_id}`, so a caller with N assets on a page must make N sequential HTTP requests to Vaulta to enrich that page.
+**Historical proposal:** any implementation must follow the current [metadata scope and permission contract](../asset_authorization.md), including authorization before returning cached metadata. The earlier authorization-gap descriptions below are historical context.
 
-This N+1 pattern was the direct cause of a production incident: linden-api's `GetResourceFilesQuery.enrich()` calls `GET /assets/{id}` once per resource file, one at a time. Each call is subject to a fixed client-side read timeout; with N sequential round-trips per page, ordinary latency variance on any single call is enough to trip that timeout and fail the *entire* page request, even though Vaulta itself was healthy and each individual asset lookup would have succeeded on its own. The per-id response cache added for `GET /assets/{id}` (see `0004-cached-asset-serving.md` and its follow-up) helps when the *same* id is requested repeatedly, but does nothing for this case, since a single page load requests N *distinct* ids, each exactly once.
+When a service needs metadata for a page of assets (e.g. a consuming API rendering a page of resource files, each backed by a Vaulta asset), it currently has no way to ask Vaulta for more than one asset at a time. The only read path is `GET /assets/{asset_id}`, so a caller with N assets on a page must make N sequential HTTP requests to Vaulta to enrich that page.
+
+This N+1 pattern was the direct cause of a production incident: a consuming API's per-file metadata enrichment loop calls `GET /assets/{id}` once per resource file, one at a time. Each call is subject to a fixed client-side read timeout; with N sequential round-trips per page, ordinary latency variance on any single call is enough to trip that timeout and fail the *entire* page request, even though Vaulta itself was healthy and each individual asset lookup would have succeeded on its own. The per-id response cache added for `GET /assets/{id}` (see `0004-cached-asset-serving.md` and its follow-up) helps when the *same* id is requested repeatedly, but does nothing for this case, since a single page load requests N *distinct* ids, each exactly once.
 
 ## Solution
 
@@ -13,12 +15,12 @@ Add a batch read endpoint to Vaulta that accepts a list of asset ids and returns
 - The batch endpoint reads through the same per-id record cache already built for `GET /assets/{id}`: each requested id is checked against the cache first, and only the ids that miss are fetched from Postgres, in a single batched query — not one query per missing id.
 - Authorization semantics match `GET /assets/{id}` exactly: no ownership filtering. (`GET /assets/{id}` today has no ownership check at all — that's a pre-existing gap tracked separately in [#126](https://github.com/tesserahq/vaulta/issues/126), not something this PRD changes or depends on. The batch endpoint is deliberately consistent with the single-get endpoint it's meant to replace for this use case, rather than introducing new, stricter behavior on only one of the two.)
 
-Updating linden-api's `GetResourceFilesQuery` to actually call this new endpoint instead of looping over `GET /assets/{id}` is a separate follow-up PR in the linden-api repo, once this endpoint exists and ships.
+Updating a consuming API's metadata enrichment code to actually call this new endpoint instead of looping over `GET /assets/{id}` is a separate follow-up PR in the consuming API repository, once this endpoint exists and ships.
 
 ## User Stories
 
-1. As linden-api enriching a page of resource files, I want to fetch metadata for all the assets on that page in a single request, so that page load time no longer scales with the number of files on the page.
-2. As linden-api enriching a page of resource files, I want that single request to not be vulnerable to the same per-call timeout that N sequential single-asset requests were, so that ordinary latency variance on Vaulta's side doesn't fail the whole page.
+1. As a consuming API enriching a page of resource files, I want to fetch metadata for all the assets on that page in a single request, so that page load time no longer scales with the number of files on the page.
+2. As a consuming API enriching a page of resource files, I want that single request to not be vulnerable to the same per-call timeout that N sequential single-asset requests were, so that ordinary latency variance on Vaulta's side doesn't fail the whole page.
 3. As a caller of the batch endpoint, I want ids that don't exist to be silently omitted from the response rather than causing the whole request to fail, so that one bad/stale id doesn't block metadata for the rest of the batch.
 4. As a caller of the batch endpoint, I want a clear, enforced limit on how many ids I can request at once, so that I get a fast, predictable error if I misuse the endpoint (e.g. accidentally pass an unbounded list) instead of an unbounded, slow query.
 5. As a platform operator, I want repeated batch requests that overlap in ids with recent single-get or batch requests to benefit from the existing per-id cache, so that database load stays proportional to unique assets actually needed, not to the number of requests.
@@ -48,7 +50,7 @@ Good tests here verify observable behavior (what gets returned, what the reposit
 
 ## Out of Scope
 
-- Updating linden-api's `GetResourceFilesQuery` (or any other caller) to actually use this new endpoint — that's a separate follow-up PR in the linden-api repo.
+- Updating a consuming API's metadata enrichment code (or any other caller) to actually use this new endpoint — that's a separate follow-up PR in the consuming API repository.
 - Fixing the missing ownership check on `GET /assets/{id}` (tracked in [#126](https://github.com/tesserahq/vaulta/issues/126)) — the batch endpoint intentionally matches existing behavior rather than resolving that gap.
 - A batch *write* endpoint (create/update/delete multiple assets in one request) — this PRD is read-only.
 - Refactoring `get_asset_by_id`'s single-lookup logic to share an implementation with the new batch lookup module.
@@ -57,6 +59,6 @@ Good tests here verify observable behavior (what gets returned, what the reposit
 
 ## Further Notes
 
-- This PRD is the direct follow-up to two things that already shipped: (1) `0004-cached-asset-serving.md`'s per-id cache, later extended to also cover `GET /assets/{id}` (not just the signed-URL serve path), and (2) an interim mitigation in linden-api (reusing a single `VaultaClient`/session across the enrichment loop instead of constructing one per resource file) that reduces connection overhead but does not eliminate the N sequential round-trips. This PRD is the proper fix for the N+1 shape of the problem; the linden-api mitigation remains valuable in the meantime and after, since not every batch of ids Vaulta serves will always go through the new endpoint.
-- The 100-id cap was chosen to match `fastapi_pagination`'s existing max page size already used elsewhere (e.g. in linden-api's resource-file listing endpoints), so that a single page of results can never produce a batch request that exceeds it.
+- This PRD is the direct follow-up to two things that already shipped: (1) `0004-cached-asset-serving.md`'s per-id cache, later extended to also cover `GET /assets/{id}` (not just the signed-URL serve path), and (2) an interim mitigation in a consuming API (reusing a single `VaultaClient`/session across the enrichment loop instead of constructing one per resource file) that reduces connection overhead but does not eliminate the N sequential round-trips. This PRD is the proper fix for the N+1 shape of the problem; the consumer-side mitigation remains valuable in the meantime and after, since not every batch of ids Vaulta serves will always go through the new endpoint.
+- The 100-id cap was chosen to match `fastapi_pagination`'s existing max page size already used elsewhere (e.g. in a consuming API's resource-file listing endpoints), so that a single page of results can never produce a batch request that exceeds it.
 - The GitHub issue documenting the `GET /assets/{id}` ownership gap ([#126](https://github.com/tesserahq/vaulta/issues/126)) also mentions the broader RBAC/workspace-scoping work tracked in issue #48; whoever picks up that issue should consider whether the batch endpoint's authorization model needs to change at the same time, since it's designed to mirror `GET /assets/{id}`'s behavior exactly.

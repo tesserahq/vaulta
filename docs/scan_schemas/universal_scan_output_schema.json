@@ -25,7 +25,7 @@
         "properties": {
           "key": {
             "type": "string",
-            "description": "Snake-case field name matching the linden-api model column where possible (e.g. number, expiration_date, state_province)"
+            "description": "Product-independent snake-case normalized field name (e.g. number, expiration_date, state_province)"
           },
           "raw_value": {
             "type": "string",

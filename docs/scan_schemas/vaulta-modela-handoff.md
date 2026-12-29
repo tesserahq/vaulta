@@ -1,6 +1,6 @@
 # Handoff: Modela Analysis Provider — Vaulta
 
-**Project:** `/Users/emiliano.jankowski/sites/linden-family/vaulta`
+**Project:** `vaulta/`
 **Date:** 2026-06-11
 **Next focus:** Implement Modela as a new `DocumentAnalysisBackend` + `AssetProcessor`
 
@@ -26,7 +26,7 @@ Key new files:
 Add Modela as a new image analysis provider. It sits alongside the existing providers (`local`, `textract`, `google_dai`, `claude`) in `app/services/analysis/`.
 
 ### SDK location
-`/Users/emiliano.jankowski/sites/linden-family/tessera-sdk-py`
+`tessera-sdk-py/`
 
 Relevant SDK files:
 - `tessera_sdk/clients/modela/client.py` — `ModelaClient`
