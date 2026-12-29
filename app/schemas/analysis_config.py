@@ -2,7 +2,9 @@ from datetime import datetime
 from typing import Any, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
+
+from app.utils.provider_secrets import redact_secrets
 
 
 class AnalysisConfigCreate(BaseModel):
@@ -25,10 +27,16 @@ class AnalysisConfigResponse(BaseModel):
     provider: str
     is_default: bool
     provider_params: dict[str, Any]
+    """Provider settings. Secrets are write-only and returned as a placeholder."""
     created_at: datetime
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("provider_params")
+    @classmethod
+    def hide_secrets(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return redact_secrets(value)
 
 
 class AnalysisProviderResponse(BaseModel):

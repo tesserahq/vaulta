@@ -7,6 +7,7 @@ from app.schemas.analysis_config import (
     AnalysisConfigCreate,
     AnalysisConfigResponse,
 )
+from app.utils.provider_secrets import RedactedSecretError, restore_secrets
 
 
 class CreateAnalysisConfigCommand:
@@ -17,8 +18,12 @@ class CreateAnalysisConfigCommand:
 
     def execute(self, data: AnalysisConfigCreate) -> AnalysisConfigResponse:
         try:
+            # Nothing is stored yet, so this only refuses placeholders.
+            restore_secrets(data.provider_params)
             record = self.analysis_config_repository.create(data)
             return AnalysisConfigResponse.model_validate(record)
+        except RedactedSecretError:
+            raise
         except Exception as e:
             self.db.rollback()
             raise Exception(f"Failed to create analysis config: {str(e)}")
