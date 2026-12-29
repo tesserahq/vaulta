@@ -339,3 +339,54 @@ def test_without_override_the_config_decides():
     )
 
     assert processors[0].model == "from-config"
+
+
+# ---------------------------------------------------------------------------
+# Document type catalog (tesserahq/vaulta#197)
+# ---------------------------------------------------------------------------
+
+CATALOG = {
+    "country": "ES",
+    "types": [
+        {
+            "key": "es.vehicle.itv_card",
+            "label": "Tarjeta ITV",
+            "fields": ["license_plate"],
+        }
+    ],
+}
+
+
+def test_the_uploads_catalog_reaches_the_processor():
+    from app.services.processors.factory import build_processors
+
+    config = _config("modela", {"model": "scan"})
+
+    processors = build_processors(
+        config, True, False, provider_params={"catalog": CATALOG}
+    )
+
+    assert processors[0].model == "scan"
+    assert processors[0].catalog == CATALOG
+
+
+@patch("app.services.processors.modela._get_delegated_token", return_value="tok")
+@patch("tessera_sdk.clients.modela.client.ModelaClient._make_request")
+def test_the_catalog_is_sent_to_modela(mock_request, mock_token):
+    data = {"document_type": "es.vehicle.itv_card", "proposed_type": None}
+    mock_request.return_value.json.return_value = {
+        "data": data,
+        "model": "scan",
+        "request_id": "req-1",
+    }
+
+    result = ModelaAnalysisProcessor(catalog=CATALOG).process(
+        b"bytes", CONTENT_TYPE, ASSET_URL, CTX
+    )
+
+    assert result == {"extracted_data": data}
+    assert mock_request.call_args.kwargs["data"] == {
+        "file_url": ASSET_URL,
+        "mime_type": CONTENT_TYPE,
+        "catalog": CATALOG,
+    }

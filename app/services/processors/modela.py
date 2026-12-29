@@ -23,6 +23,14 @@ def _model_kwargs(model: str | None) -> dict[str, str]:
     return {"model": model} if model else {}
 
 
+def _catalog_kwargs(catalog: dict[str, Any] | None) -> dict[str, Any]:
+    if catalog is None:
+        return {}
+    from tessera_sdk.clients.modela import DocumentTypeCatalog
+
+    return {"catalog": DocumentTypeCatalog.model_validate(catalog)}
+
+
 def _get_delegated_token(ctx: ProcessorContext) -> str:
     from app.config import get_settings
     from tessera_sdk.clients.identies.client import IdentiesClient
@@ -45,10 +53,15 @@ class ModelaAnalysisProcessor(AssetProcessor):
     `model` is a Modela ModelConfig slug (e.g. "will-scan"); its output_schema
     decides the shape of `extracted_data`. Without it Modela uses its default
     scan config.
+
+    `catalog` lists the document types to choose from (tesserahq/modela#162).
     """
 
-    def __init__(self, model: str | None = None) -> None:
+    def __init__(
+        self, model: str | None = None, catalog: dict[str, Any] | None = None
+    ) -> None:
         self.model = model
+        self.catalog = catalog
 
     def process(
         self,
@@ -66,6 +79,7 @@ class ModelaAnalysisProcessor(AssetProcessor):
                 mime_type=content_type,
                 project_id=ctx.project_id,
                 **_model_kwargs(self.model),
+                **_catalog_kwargs(self.catalog),
             )
             return {"extracted_data": response.data}
         except Exception:

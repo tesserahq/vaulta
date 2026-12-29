@@ -25,7 +25,8 @@ from app.schemas.common import MessageResponse
 from app.models.user import User
 from app.repositories.asset_repository import AssetRepository
 import json
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from tessera_sdk.clients.modela import DocumentTypeCatalog
 import os
 from datetime import datetime
 import httpx
@@ -332,7 +333,9 @@ def upload_asset_endpoint(
         None,
         description=(
             "Optional JSON object merged over the analysis config's "
-            'provider_params for this upload, e.g. {"model": "will-scan"}.'
+            'provider_params for this upload, e.g. {"model": "will-scan"}. '
+            "With provider 'modela', `catalog` lists the document types to "
+            "choose from."
         ),
     ),
     summarize: bool = Form(False),
@@ -368,7 +371,8 @@ def upload_asset_endpoint(
     - config_id: Optional AnalysisConfig to use (defaults to the default config)
     - provider: Optional extraction provider, overriding the config's
     - provider_params: Optional JSON object merged over the config's
-      provider_params, e.g. {"model": "will-scan"} with provider "modela"
+      provider_params, e.g. {"model": "will-scan"} with provider "modela".
+      A "catalog" of document types is checked here and passed to Modela
 
     Extraction and summarization run in the background worker. When either is
     requested the response comes back with state "processing" and no
@@ -493,7 +497,23 @@ def _parse_extraction_override(
             raise HTTPException(
                 status_code=400, detail="provider_params must be a JSON object"
             )
+        _validate_catalog(params.get("catalog"))
     return provider, params
+
+
+def _validate_catalog(catalog: Any) -> None:
+    """Refuse a malformed document type catalog now: the worker could only log it."""
+    if catalog is None:
+        return
+    try:
+        DocumentTypeCatalog.model_validate(catalog)
+    except ValidationError as e:
+        error = e.errors(include_url=False, include_input=False)[0]
+        path = ".".join(str(part) for part in ("catalog", *error["loc"]))
+        raise HTTPException(
+            status_code=400,
+            detail=f"provider_params.{path} is invalid: {error['msg']}",
+        )
 
 
 def _resolve_upload_scope(
