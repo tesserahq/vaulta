@@ -33,14 +33,15 @@ class MockStorageBackend:
 
 
 @pytest.fixture(autouse=True)
-def allow_custos_asset_create():
-    """These tests exercise upload behavior, not Custos; allow every create check.
+def allow_custos():
+    """These tests exercise the endpoints, not Custos; allow every check.
 
-    The denial and wildcard cases are covered in test_asset_upload_scope.py, which
-    patches this function again with its own behavior.
+    Denials are covered in test_asset_upload_scope.py and test_asset_access.py.
     """
-    with patch(
-        "app.routers.assets.authorize_asset_action", new=Mock(return_value=None)
+    allow = Mock(return_value=None)
+    with (
+        patch("app.routers.assets.authorize_asset_action", new=allow),
+        patch("app.services.asset_access.authorize_asset_action", new=allow),
     ):
         yield
 
@@ -98,7 +99,7 @@ class TestAssetsRouter:
         assert data["extracted_data"] == {"document_type": "passport"}
         assert data["summary"] == {"text": "A passport.", "provider": "modela"}
 
-    def test_get_asset_never_writes_record_cache(self, client, setup_asset):
+    def test_get_asset_never_writes_cache(self, client, setup_asset):
         """Decrypted results must not be copied into Redis by the read path."""
         underlying = Mock()
         underlying.read.return_value = None
@@ -135,7 +136,7 @@ class TestAssetsRouter:
         assert "Asset not found" in response.json()["detail"]
 
     def test_delete_asset_invalidates_cache(self, client, setup_asset):
-        """Deleting an asset must invalidate any cached serve-metadata and record entries for it."""
+        """Deleting an asset must invalidate the cached serve metadata for it."""
         underlying = Mock()
         underlying.read.return_value = None
         cache = AssetCache(underlying)
@@ -145,18 +146,9 @@ class TestAssetsRouter:
             response = client.delete(f"/assets/{setup_asset.id}")
 
             assert response.status_code == 200
-            underlying.delete.assert_any_call(f"v2:{setup_asset.id}")
-            underlying.delete.assert_any_call(f"record:v2:{setup_asset.id}")
+            underlying.delete.assert_called_once_with(f"v2:{setup_asset.id}")
         finally:
             del client.app.dependency_overrides[get_asset_cache]
-
-    def test_delete_asset_not_authorized(self, client, setup_another_asset):
-        """Test deleting an asset owned by another user."""
-        asset_id = setup_another_asset.id
-
-        response = client.delete(f"/assets/{asset_id}")
-        assert response.status_code == 403
-        assert "Not authorized to delete this asset" in response.json()["detail"]
 
     def test_delete_asset_invalid_uuid(self, client):
         """Test deleting an asset with invalid UUID format."""

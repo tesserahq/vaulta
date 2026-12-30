@@ -10,6 +10,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 from app.cache.asset_cache import AssetCache
 from app.constants.asset import AssetClassification
+from app.services.asset_access import get_authorized_asset
 from app.services.project_authorization import GLOBAL_DOMAIN, authorize_asset_action
 from app.commands.assets.delete_asset_command import DeleteAssetCommand
 from app.db import get_db
@@ -38,7 +39,6 @@ from app.utils.auth import get_current_user
 from app.utils.content_disposition import content_disposition
 from app.utils.token_utils import verify_signed_url
 from app.routers.utils.dependencies import (
-    get_asset_by_id,
     get_asset_cache,
     get_validated_file,
     resolve_analysis_config,
@@ -93,22 +93,23 @@ def get_all_assets(
 
 @router.get("/{asset_id}", response_model=AssetDetail)
 def get_asset(
+    request: Request,
     asset_id: UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Get a specific asset by UUID, including extracted_data and summary.
 
+    The caller needs `read` on `vaulta.asset` in the asset's project. An asset the
+    caller may not read returns 404, the same as one that doesn't exist.
+
     Uploads that ask for extraction or a summary return in `processing`; poll
     this endpoint until `state` is `completed` or `processing_failed`.
 
-    Reads Postgres directly rather than through the record cache, so the
+    Reads Postgres directly, never a cache, so the
     decrypted extraction and summary are never written to Redis.
     """
-    asset = AssetRepository(db).get_asset(asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
-    return asset
+    return get_authorized_asset(request, db, current_user, asset_id, "read")
 
 
 def _load_serving_metadata(asset_uuid: UUID, db: Session, cache: AssetCache):
@@ -787,7 +788,8 @@ def create_asset_from_url(
 
 @router.delete("/{asset_id}", response_model=MessageResponse)
 def delete_asset(
-    asset: Asset = Depends(get_asset_by_id),
+    request: Request,
+    asset_id: UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     cache: AssetCache = Depends(get_asset_cache),
@@ -795,18 +797,16 @@ def delete_asset(
     """
     Delete an asset by ID.
 
-    The asset must exist and belong to the current user.
-    Returns a success message with consistent response format.
+    The caller needs `delete` on `vaulta.asset` in the asset's project; uploading it
+    is not enough. An asset the caller may not delete returns 404, the same as one
+    that doesn't exist.
     """
-    if asset.user_id != current_user.id:
-        raise HTTPException(
-            status_code=403, detail="Not authorized to delete this asset"
-        )
+    get_authorized_asset(request, db, current_user, asset_id, "delete")
 
-    success = DeleteAssetCommand(db, cache=cache).execute(asset.id)
+    success = DeleteAssetCommand(db, cache=cache).execute(asset_id)
     if not success:
         raise HTTPException(status_code=500, detail="Failed to delete asset")
 
     return MessageResponse(
-        message="Asset deleted successfully", details={"asset_id": str(asset.id)}
+        message="Asset deleted successfully", details={"asset_id": str(asset_id)}
     )

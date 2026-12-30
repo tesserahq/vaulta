@@ -81,6 +81,4 @@ class TestAssetCache:
 
         cache.invalidate(asset_id)
 
-        underlying.delete.assert_any_call(f"v2:{asset_id}")
-        underlying.delete.assert_any_call(f"record:v2:{asset_id}")
-        assert underlying.delete.call_count == 2
+        underlying.delete.assert_called_once_with(f"v2:{asset_id}")
