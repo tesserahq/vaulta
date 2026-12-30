@@ -51,20 +51,45 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/assets", tags=["assets"])
 
 
+# Types that can't run scripts, and that browsers couldn't show if sandboxed. Compared
+# with the whole declared type: browsers read "image/png, text/html" as HTML, so never
+# match on a prefix or a parsed part.
+_INERT_TYPES = frozenset(
+    {
+        "application/pdf",
+        "image/avif",
+        "image/bmp",
+        "image/gif",
+        "image/heic",
+        "image/heif",
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/tiff",
+        "image/webp",
+        "audio/aac",
+        "audio/mp4",
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/wav",
+        "audio/webm",
+        "video/mp4",
+        "video/mpeg",
+        "video/ogg",
+        "video/quicktime",
+        "video/webm",
+    }
+)
+
+
 def _untrusted_content_headers(mime_type: str) -> Dict[str, str]:
     """Stop an uploaded file from running scripts on the origin that shows it.
 
     Uploads are untrusted, and so is the type the uploader declared. A browser may not
-    guess another type, and anything that could hold markup (HTML, SVG, XML, unknown)
-    is sandboxed. Media and PDFs can't run scripts there, and the sandbox would stop
-    browsers from showing them.
+    guess another type, and everything outside ``_INERT_TYPES`` is sandboxed.
     """
     headers = {"X-Content-Type-Options": "nosniff"}
-    kind = mime_type.split(";")[0].strip().lower()
-    inert = kind == "application/pdf" or (
-        kind.startswith(("image/", "audio/", "video/")) and "xml" not in kind
-    )
-    if not inert:
+    if mime_type.lower() not in _INERT_TYPES:
         headers["Content-Security-Policy"] = (
             "sandbox; default-src 'none'; style-src 'unsafe-inline'"
         )

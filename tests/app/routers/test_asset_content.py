@@ -105,6 +105,8 @@ def headers_for(request, client, db, stored, custos):
         "image/svg+xml; charset=utf-8",
         "application/xml",
         "?",
+        "image/png, text/html",
+        "image/png;a=b, text/html",
     ],
 )
 def test_uploaded_markup_cannot_run_on_the_origin_that_shows_it(headers_for, mime_type):

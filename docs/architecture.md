@@ -94,6 +94,6 @@ A denied check returns 403, and a Custos failure returns 503. The project filter
 
 `GET /assets/{id}/content` returns the file itself under the same `read` rule, checked on every request. Responses are `private, no-store`, so a member who loses access is refused the next time. A service that can read many projects should pass the `project_id` it is acting for: a file in any other project is then a 404, even though the service itself could read it.
 
-Uploads are untrusted, so this route and `/assets/serve` send `nosniff`, and sandbox every type that could hold markup (including SVG) with a Content-Security-Policy. PDFs and other media are not sandboxed, because browsers couldn't show them.
+Uploads are untrusted, so this route and `/assets/serve` send `nosniff`, and sandbox every type with a Content-Security-Policy, except an exact list of PDF, image, audio and video types that can't run scripts and that browsers couldn't show sandboxed.
 
 An asset the caller may not access returns 404, the same as one that doesn't exist. A Custos failure returns 503 for every ID, so an outage doesn't reveal which assets exist either.
