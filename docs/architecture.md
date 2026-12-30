@@ -88,4 +88,8 @@ The `config_id` form field on `POST /assets` overrides the default for that spec
 
 A denied check returns 403, and a Custos failure returns 503. The project filter runs in SQL, before pagination.
 
-`GET /assets/{id}` doesn't check the project yet; see [#126](https://github.com/tesserahq/vaulta/issues/126).
+## Reading and deleting one asset
+
+`GET /assets/{id}` needs `read`, and `DELETE /assets/{id}` needs `delete`, on `vaulta.asset` in the project that owns the asset. Having uploaded the asset grants neither. An asset without a project is checked on the wildcard domain.
+
+An asset the caller may not access returns 404, the same as one that doesn't exist. A Custos failure returns 503 for every ID, so an outage doesn't reveal which assets exist either.

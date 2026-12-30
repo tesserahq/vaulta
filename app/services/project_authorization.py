@@ -1,4 +1,4 @@
-"""Custos checks for project-scoped asset uploads and listings (PRD 0006).
+"""Custos checks for assets in a project (PRD 0006).
 
 An upload may only attach an asset to a project the caller can create assets in.
 The global scope ("*", stored as NULL) is a Custos check on the wildcard domain,
@@ -22,8 +22,8 @@ def authorize_asset_action(
     """Raise 403 unless Custos allows the caller to ``action`` assets in ``domain``.
 
     ``create`` covers uploads. ``publish`` covers shareable media, which is reachable
-    without login, so it is a separate grant (PRD 0006). ``read`` covers listing and
-    label search.
+    without login, so it is a separate grant (PRD 0006). ``read`` covers listing,
+    label search and reads by ID. ``delete`` covers deletion.
     """
     settings = get_settings()
     if not settings.custos_api_url:
