@@ -92,6 +92,8 @@ A denied check returns 403, and a Custos failure returns 503. The project filter
 
 `GET /assets/{id}` needs `read`, and `DELETE /assets/{id}` needs `delete`, on `vaulta.asset` in the project that owns the asset. Having uploaded the asset grants neither. An asset without a project is checked on the wildcard domain.
 
-`GET /assets/{id}/content` returns the file itself under the same `read` rule, checked on every request. Responses are `private, no-store`, so a member who loses access is refused the next time. They also carry `nosniff` and, except for PDFs, a sandboxing Content-Security-Policy, because uploads are untrusted and a product may pass them on from its own origin.
+`GET /assets/{id}/content` returns the file itself under the same `read` rule, checked on every request. Responses are `private, no-store`, so a member who loses access is refused the next time. A service that can read many projects should pass the `project_id` it is acting for: a file in any other project is then a 404, even though the service itself could read it.
+
+Uploads are untrusted, so this route and `/assets/serve` send `nosniff`, and sandbox every type that could hold markup (including SVG) with a Content-Security-Policy. PDFs and other media are not sandboxed, because browsers couldn't show them.
 
 An asset the caller may not access returns 404, the same as one that doesn't exist. A Custos failure returns 503 for every ID, so an outage doesn't reveal which assets exist either.

@@ -5,15 +5,19 @@ files on disk are real.
 """
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from app.cache.asset_cache import AssetCache
+from app.config import get_settings
 from app.models.asset import Asset
 from app.routers.assets import get_storage_backend
+from app.routers.utils.dependencies import get_asset_cache
 from app.storage.local import LocalStorageBackend
+from app.utils.token_utils import derive_secret, sign_serve_url
 
 PROJECT = uuid4()
 
@@ -70,14 +74,41 @@ def test_reader_gets_the_file_and_nothing_may_keep_it(client, stored, custos):
     assert response.headers["cache-control"] == "private, no-store"
 
 
-def test_uploaded_markup_cannot_run_on_the_origin_that_shows_it(
-    client, db, stored, custos
-):
-    db.get(Asset, stored.id).mime_type = "image/svg+xml"
-    db.commit()
+@pytest.fixture(params=["content", "serve"])
+def headers_for(request, client, db, stored, custos):
+    """Response headers for a file of a given type, on each route that shows files."""
     custos.grants = {("read", str(PROJECT))}
+    client.app.dependency_overrides[get_asset_cache] = lambda: AssetCache(
+        Mock(read=Mock(return_value=None))
+    )
 
-    headers = _content(client, stored.id).headers
+    def get(mime_type):
+        db.get(Asset, stored.id).mime_type = mime_type
+        db.commit()
+        url = f"/assets/{stored.id}/content"
+        if request.param == "serve":
+            secret = derive_secret("app", get_settings().master_secret_key)
+            url = sign_serve_url(str(stored.id), "app", 60, secret)
+        response = client.get(url)
+        assert response.status_code == 200
+        return response.headers
+
+    yield get
+    del client.app.dependency_overrides[get_asset_cache]
+
+
+@pytest.mark.parametrize(
+    "mime_type",
+    [
+        "text/html",
+        "IMAGE/SVG+XML",
+        "image/svg+xml; charset=utf-8",
+        "application/xml",
+        "?",
+    ],
+)
+def test_uploaded_markup_cannot_run_on_the_origin_that_shows_it(headers_for, mime_type):
+    headers = headers_for(mime_type)
 
     assert headers["x-content-type-options"] == "nosniff"
     policy = [part.strip() for part in headers["content-security-policy"].split(";")]
@@ -85,12 +116,9 @@ def test_uploaded_markup_cannot_run_on_the_origin_that_shows_it(
     assert "default-src 'none'" in policy
 
 
-def test_pdf_is_not_sandboxed_so_browsers_can_show_it(client, db, stored, custos):
-    db.get(Asset, stored.id).mime_type = "application/pdf"
-    db.commit()
-    custos.grants = {("read", str(PROJECT))}
-
-    headers = _content(client, stored.id).headers
+@pytest.mark.parametrize("mime_type", ["application/pdf", "image/png", "video/mp4"])
+def test_browsers_can_show_pdfs_and_media(headers_for, mime_type):
+    headers = headers_for(mime_type)
 
     assert "content-security-policy" not in headers
     assert headers["x-content-type-options"] == "nosniff"
@@ -112,6 +140,20 @@ def test_refused_and_missing_files_look_the_same(client, stored, custos):
 
     assert refused.status_code == missing.status_code == 404
     assert refused.json() == missing.json()
+
+
+def test_service_acting_for_one_project_cannot_get_anothers_file(
+    client, stored, custos
+):
+    other = uuid4()
+    custos.grants = {("read", str(PROJECT)), ("read", str(other))}
+
+    def fetch(project):
+        url = f"/assets/{stored.id}/content"
+        return client.get(url, params={"project_id": str(project)})
+
+    assert fetch(PROJECT).status_code == 200
+    assert fetch(other).status_code == 404
 
 
 def test_custos_failure_refuses_the_file(client, stored, custos):

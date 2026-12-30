@@ -51,18 +51,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/assets", tags=["assets"])
 
 
-def _private_content_headers(mime_type: str) -> Dict[str, str]:
-    """Headers for private bytes, which a consumer may proxy on its own origin.
+def _untrusted_content_headers(mime_type: str) -> Dict[str, str]:
+    """Stop an uploaded file from running scripts on the origin that shows it.
 
-    Nothing may keep a copy, so losing access denies the next request. Uploads are
-    untrusted, so a browser may not guess a type, or run scripts in an uploaded HTML
-    or SVG file. PDFs go without the sandbox, which stops Chrome's viewer opening them.
+    Uploads are untrusted, and so is the type the uploader declared. A browser may not
+    guess another type, and anything that could hold markup (HTML, SVG, XML, unknown)
+    is sandboxed. Media and PDFs can't run scripts there, and the sandbox would stop
+    browsers from showing them.
     """
-    headers = {
-        "Cache-Control": "private, no-store",
-        "X-Content-Type-Options": "nosniff",
-    }
-    if mime_type != "application/pdf":
+    headers = {"X-Content-Type-Options": "nosniff"}
+    kind = mime_type.split(";")[0].strip().lower()
+    inert = kind == "application/pdf" or (
+        kind.startswith(("image/", "audio/", "video/")) and "xml" not in kind
+    )
+    if not inert:
         headers["Content-Security-Policy"] = (
             "sandbox; default-src 'none'; style-src 'unsafe-inline'"
         )
@@ -148,13 +150,14 @@ async def _stored_file_response(
     storage: StorageBackend,
     asset_id: str,
     metadata: AssetServeMetadata,
-    delivery_headers: Dict[str, str],
+    cache_control: str,
 ) -> Response:
     """Send an asset's bytes. The caller has already decided who may have them."""
     # Built before the upstream request is opened, so a failure here can't leak it.
     headers = {
         "Content-Disposition": content_disposition(metadata.filename),
-        **delivery_headers,
+        "Cache-Control": cache_control,
+        **_untrusted_content_headers(metadata.mime_type),
     }
 
     if isinstance(storage, LocalStorageBackend):
@@ -207,7 +210,11 @@ async def _stored_file_response(
 
 
 def _authorize_content(
-    request: Request, db: Session, user: User, asset_id: UUID
+    request: Request,
+    db: Session,
+    user: User,
+    asset_id: UUID,
+    expected_project: Optional[UUID],
 ) -> AssetServeMetadata:
     """Authorize reading a file, then release the DB connection.
 
@@ -216,6 +223,8 @@ def _authorize_content(
     """
     try:
         asset = get_authorized_asset(request, db, user, asset_id, "read")
+        if expected_project is not None and asset.project_id != expected_project:
+            raise HTTPException(status_code=404, detail="Asset not found")
         return AssetServeMetadata(
             mime_type=str(asset.mime_type), filename=str(asset.filename)
         )
@@ -227,6 +236,13 @@ def _authorize_content(
 async def get_asset_content(
     request: Request,
     asset_id: UUID,
+    project_id: Optional[UUID] = Query(
+        None,
+        description=(
+            "Send the file only if it belongs to this project. For a service that can "
+            "read many projects and is acting for one of them."
+        ),
+    ),
     storage: StorageBackend = Depends(get_storage_backend),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -238,14 +254,15 @@ async def get_asset_content(
     that doesn't exist.
     """
     metadata = await run_in_threadpool(
-        _authorize_content, request, db, current_user, asset_id
+        _authorize_content, request, db, current_user, asset_id, project_id
     )
     try:
         return await _stored_file_response(
             storage,
             str(asset_id),
             metadata,
-            _private_content_headers(metadata.mime_type),
+            # Nothing may keep a copy, so losing access denies the next request.
+            "private, no-store",
         )
     except HTTPException:
         raise
@@ -285,7 +302,7 @@ async def serve_asset_via_signed_url(
             storage,
             asset_id,
             metadata,
-            {"Cache-Control": "public, max-age=31536000, immutable"},
+            "public, max-age=31536000, immutable",
         )
 
     except HTTPException:
