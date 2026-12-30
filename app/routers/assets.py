@@ -1,14 +1,14 @@
 from fastapi import APIRouter, UploadFile, Depends, HTTPException, Form, Query, Request
 from typing import Optional, List, Dict, Any
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from app.storage.base import StorageBackend
 from app.storage.factory import StorageFactory
 from app.storage.local import LocalStorageBackend
 from uuid import UUID
 from sqlalchemy.orm import Session
-from app.cache.asset_cache import AssetCache
+from app.cache.asset_cache import AssetCache, AssetServeMetadata
 from app.constants.asset import AssetClassification
 from app.services.asset_access import get_authorized_asset
 from app.services.project_authorization import GLOBAL_DOMAIN, authorize_asset_action
@@ -49,6 +49,24 @@ from app.providers import AnalysisProvider
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/assets", tags=["assets"])
+
+
+def _private_content_headers(mime_type: str) -> Dict[str, str]:
+    """Headers for private bytes, which a consumer may proxy on its own origin.
+
+    Nothing may keep a copy, so losing access denies the next request. Uploads are
+    untrusted, so a browser may not guess a type, or run scripts in an uploaded HTML
+    or SVG file. PDFs go without the sandbox, which stops Chrome's viewer opening them.
+    """
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if mime_type != "application/pdf":
+        headers["Content-Security-Policy"] = (
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+        )
+    return headers
 
 
 def get_storage_backend() -> StorageBackend:
@@ -126,6 +144,117 @@ def _load_serving_metadata(asset_uuid: UUID, db: Session, cache: AssetCache):
         db.close()
 
 
+async def _stored_file_response(
+    storage: StorageBackend,
+    asset_id: str,
+    metadata: AssetServeMetadata,
+    delivery_headers: Dict[str, str],
+) -> Response:
+    """Send an asset's bytes. The caller has already decided who may have them."""
+    # Built before the upstream request is opened, so a failure here can't leak it.
+    headers = {
+        "Content-Disposition": content_disposition(metadata.filename),
+        **delivery_headers,
+    }
+
+    if isinstance(storage, LocalStorageBackend):
+        file_path = storage.private_dir / asset_id
+
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="Asset not found")
+
+        stat_info = os.stat(file_path)
+        last_modified = datetime.fromtimestamp(stat_info.st_mtime)
+        headers["ETag"] = f'"{stat_info.st_size}-{int(stat_info.st_mtime)}"'
+        headers["Last-Modified"] = last_modified.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        return FileResponse(file_path, media_type=metadata.mime_type, headers=headers)
+
+    # For S3 and other backends: proxy the bytes through the server, so clients
+    # never see a presigned URL.
+    presigned_url = await run_in_threadpool(storage.get_url, asset_id)
+
+    # Open the upstream response before committing to a 200, so an S3 error isn't
+    # streamed back to the client as the asset (and cached, on the public route).
+    s3_client = httpx.AsyncClient()
+    try:
+        s3_response = await s3_client.send(
+            s3_client.build_request("GET", presigned_url), stream=True
+        )
+    except Exception:
+        await s3_client.aclose()
+        raise
+
+    async def close_upstream():
+        await s3_response.aclose()
+        await s3_client.aclose()
+
+    if s3_response.status_code != 200:
+        await close_upstream()
+        if s3_response.status_code == 404:
+            raise HTTPException(status_code=404, detail="Asset not found")
+        raise HTTPException(status_code=502, detail="Error fetching asset from storage")
+
+    for name in ("Content-Length", "Content-Encoding", "ETag", "Last-Modified"):
+        if name in s3_response.headers:
+            headers[name] = s3_response.headers[name]
+
+    return StreamingResponse(
+        s3_response.aiter_raw(chunk_size=65536),
+        media_type=metadata.mime_type,
+        headers=headers,
+        background=BackgroundTask(close_upstream),
+    )
+
+
+def _authorize_content(
+    request: Request, db: Session, user: User, asset_id: UUID
+) -> AssetServeMetadata:
+    """Authorize reading a file, then release the DB connection.
+
+    Reads Postgres, not the serve cache: the project must be the current one. The
+    close is for the same reason as in ``_load_serving_metadata``.
+    """
+    try:
+        asset = get_authorized_asset(request, db, user, asset_id, "read")
+        return AssetServeMetadata(
+            mime_type=str(asset.mime_type), filename=str(asset.filename)
+        )
+    finally:
+        db.close()
+
+
+@router.get("/{asset_id}/content", response_class=Response)
+async def get_asset_content(
+    request: Request,
+    asset_id: UUID,
+    storage: StorageBackend = Depends(get_storage_backend),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Download a file's bytes, signed in.
+
+    The caller needs `read` on `vaulta.asset` in the asset's project, checked on
+    every request. An asset the caller may not read returns 404, the same as one
+    that doesn't exist.
+    """
+    metadata = await run_in_threadpool(
+        _authorize_content, request, db, current_user, asset_id
+    )
+    try:
+        return await _stored_file_response(
+            storage,
+            str(asset_id),
+            metadata,
+            _private_content_headers(metadata.mime_type),
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        # The cause can hold a presigned URL: log it, don't echo it.
+        logger.exception("Error sending asset content")
+        raise HTTPException(status_code=500, detail="Error sending asset content")
+
+
 @router.get("/serve/{payload}")
 async def serve_asset_via_signed_url(
     payload: str,
@@ -150,76 +279,13 @@ async def serve_asset_via_signed_url(
         if metadata is None:
             raise HTTPException(status_code=404, detail="Asset not found")
 
-        if isinstance(storage, LocalStorageBackend):
-            file_path = storage.private_dir / asset_id
-
-            if not file_path.exists():
-                raise HTTPException(status_code=404, detail="Asset not found")
-
-            stat_info = os.stat(file_path)
-            last_modified = datetime.fromtimestamp(stat_info.st_mtime)
-            etag = f'"{stat_info.st_size}-{int(stat_info.st_mtime)}"'
-
-            return FileResponse(
-                file_path,
-                media_type=metadata.mime_type,
-                headers={
-                    "Content-Disposition": content_disposition(metadata.filename),
-                    "Cache-Control": "public, max-age=31536000, immutable",
-                    "ETag": etag,
-                    "Last-Modified": last_modified.strftime(
-                        "%a, %d %b %Y %H:%M:%S GMT"
-                    ),
-                },
-            )
-
-        # For S3 and other backends: proxy the bytes through the server.
-        # This avoids exposing presigned URLs to clients and works with existing /serve/ tokens.
-
         # Asset bytes never change for a given id, so serve URLs (e.g. images
         # embedded in emails) can be cached by clients/proxies/CDNs for good.
-        # Built before the upstream request is opened, so a failure here
-        # can't leak it.
-        headers = {
-            "Content-Disposition": content_disposition(metadata.filename),
-            "Cache-Control": "public, max-age=31536000, immutable",
-        }
-
-        presigned_url = await run_in_threadpool(storage.get_url, asset_id)
-
-        # Open the upstream response before committing to a 200, so an S3
-        # error isn't streamed back to the client as the asset (and then
-        # cached as immutable below).
-        s3_client = httpx.AsyncClient()
-        try:
-            s3_response = await s3_client.send(
-                s3_client.build_request("GET", presigned_url), stream=True
-            )
-        except Exception:
-            await s3_client.aclose()
-            raise
-
-        async def close_upstream():
-            await s3_response.aclose()
-            await s3_client.aclose()
-
-        if s3_response.status_code != 200:
-            await close_upstream()
-            if s3_response.status_code == 404:
-                raise HTTPException(status_code=404, detail="Asset not found")
-            raise HTTPException(
-                status_code=502, detail="Error fetching asset from storage"
-            )
-
-        for name in ("Content-Length", "Content-Encoding", "ETag", "Last-Modified"):
-            if name in s3_response.headers:
-                headers[name] = s3_response.headers[name]
-
-        return StreamingResponse(
-            s3_response.aiter_raw(chunk_size=65536),
-            media_type=metadata.mime_type,
-            headers=headers,
-            background=BackgroundTask(close_upstream),
+        return await _stored_file_response(
+            storage,
+            asset_id,
+            metadata,
+            {"Cache-Control": "public, max-age=31536000, immutable"},
         )
 
     except HTTPException:

@@ -26,6 +26,10 @@ CONFIG = TransactionGuardConfig(
             "streams the S3 object through httpx.AsyncClient; the asset lookup "
             "and presign run in the threadpool and release the connection first"
         ),
+        ("routers/assets.py", "get_asset_content"): (
+            "streams the S3 object through httpx.AsyncClient; the lookup and Custos "
+            "check run in the threadpool and release the connection first"
+        ),
     },
 )
 
