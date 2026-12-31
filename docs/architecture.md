@@ -88,6 +88,8 @@ The `config_id` form field on `POST /assets` overrides the default for that spec
 
 A denied check returns 403, and a Custos failure returns 503. The project filter runs in SQL, before pagination.
 
+A caller's own user ID is also a valid `project_id`: their personal space, where they can always store, read and delete files without a Custos grant ([PRD 0007](prds/0007-personal-space.md)). Files there aren't analyzed or fetched from a URL, and only images can be `shareable`.
+
 ## Reading and deleting one asset
 
 `GET /assets/{id}` needs `read`, and `DELETE /assets/{id}` needs `delete`, on `vaulta.asset` in the project that owns the asset. Having uploaded the asset grants neither. An asset without a project is checked on the wildcard domain.

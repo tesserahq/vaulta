@@ -14,7 +14,7 @@ from app.services.project_authorization import GLOBAL_DOMAIN, authorize_asset_ac
 def get_authorized_asset(
     request: Request, db: Session, user: User, asset_id: UUID, action: str
 ) -> Asset:
-    """Return the asset if Custos lets the caller ``action`` it, else raise 404.
+    """Return the asset if the caller may ``action`` it, else raise 404.
 
     An asset without a project is checked on the wildcard domain. So is an asset that
     doesn't exist: skipping the check would tell the two apart whenever Custos is
