@@ -11,7 +11,11 @@ from sqlalchemy.orm import Session
 from app.cache.asset_cache import AssetCache, AssetServeMetadata
 from app.constants.asset import AssetClassification
 from app.services.asset_access import get_authorized_asset
-from app.services.project_authorization import GLOBAL_DOMAIN, authorize_asset_action
+from app.services.project_authorization import (
+    GLOBAL_DOMAIN,
+    authorize_asset_action,
+    is_personal_space,
+)
 from app.commands.assets.delete_asset_command import DeleteAssetCommand
 from app.db import get_db
 from app.services.asset_lookup import get_asset_for_serving
@@ -79,6 +83,13 @@ _INERT_TYPES = frozenset(
         "video/quicktime",
         "video/webm",
     }
+)
+
+
+# What a person may make shareable in their own space (PRD 0007): images that can't run
+# scripts.
+_PERSONAL_SHAREABLE_TYPES = frozenset(
+    mime_type for mime_type in _INERT_TYPES if mime_type.startswith("image/")
 )
 
 
@@ -592,6 +603,13 @@ def upload_asset_endpoint(
     project_scope, classification = _resolve_upload_scope(
         request, current_user, project_id, visibility
     )
+    _check_personal_upload(
+        current_user,
+        project_scope,
+        classification,
+        mime_type=file.content_type or "",
+        analyze=extract_data or summarize,
+    )
 
     return upload_asset(
         file=file,
@@ -688,6 +706,34 @@ def _resolve_upload_scope(
     return project_scope, classification
 
 
+def _check_personal_upload(
+    current_user: User,
+    project_scope: Optional[UUID],
+    classification: str,
+    mime_type: str,
+    analyze: bool,
+) -> None:
+    """Refuse what the caller's own space isn't for (400). See PRD 0007.
+
+    Everyone who can sign in has one without being granted anything, so it only stores
+    files, and only images can be reached without login.
+    """
+    if not is_personal_space(UUID(str(current_user.id)), str(project_scope)):
+        return
+    if analyze:
+        raise HTTPException(
+            status_code=400, detail="Files in a personal space can't be analyzed"
+        )
+    if (
+        classification == AssetClassification.SHAREABLE.value
+        and mime_type.lower() not in _PERSONAL_SHAREABLE_TYPES
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Only images can be shareable in a personal space",
+        )
+
+
 def _parse_project_scope(project_id: Optional[str]) -> Optional[UUID]:
     """Return the project a request names; "*" (global scope) is None.
 
@@ -772,6 +818,11 @@ def create_asset_from_url(
     project_scope, classification = _resolve_upload_scope(
         http_request, current_user, request.project_id, request.visibility
     )
+    if is_personal_space(UUID(str(current_user.id)), str(project_scope)):
+        raise HTTPException(
+            status_code=400,
+            detail="Upload the file: a personal space can't fetch one from a URL",
+        )
 
     # Validate URL
     try:
