@@ -73,6 +73,11 @@ class AssetInDB(AssetBase):
 
     id: UUID
     """Unique identifier for the file."""
+    project_id: Optional[UUID] = None
+    """Owning project, or the owner's user ID for a personal space. None for global-scope
+    and legacy files. Check it before storing an asset ID on a record (PRD 0006, 0007)."""
+    classification: Optional[str] = None
+    """"private" or "shareable". None for legacy files, served like shareable ones."""
     user_id: UUID
     """ID of the user who owns the file."""
     created_at: datetime
