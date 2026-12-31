@@ -37,7 +37,7 @@ It relies on user IDs and project IDs never being equal. Both are random UUIDs c
 
 ## What products must do
 
-- A product that stores a person's file by asset ID (a profile photo, for example) must check that the asset's `project_id` is that person's user ID before accepting it. PRD 0006 asks the same for project attachments.
+- A product that stores a person's file by asset ID (a profile photo, for example) must check that the asset's `project_id`, returned by `GET /assets/{id}`, is that person's user ID before accepting it. PRD 0006 asks the same for project attachments.
 - When a user is deleted, whoever deletes them must also delete the files in their space. Vaulta doesn't do this: deleting a user row keeps their uploads (PRD 0006).
 
 ## Alternatives considered

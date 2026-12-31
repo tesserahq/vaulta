@@ -66,7 +66,10 @@ def test_a_person_reads_lists_and_deletes_their_own_files(
 ):
     asset_id = _own(db, setup_asset, me).id
 
-    assert client.get(f"/assets/{asset_id}").status_code == 200
+    detail = client.get(f"/assets/{asset_id}")
+    assert detail.status_code == 200
+    assert detail.json()["project_id"] == me
+    assert detail.json()["classification"] == setup_asset.classification
     listing = client.get("/assets", params={"project_id": me})
     assert [item["id"] for item in listing.json()] == [str(asset_id)]
     assert client.delete(f"/assets/{asset_id}").status_code < 300
