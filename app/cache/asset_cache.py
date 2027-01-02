@@ -14,6 +14,8 @@ class AssetServeMetadata:
 
     mime_type: str
     filename: str
+    classification: Optional[str] = None
+    """"private" or "shareable". None for legacy assets."""
 
 
 @dataclass
@@ -35,11 +37,11 @@ class AssetCache:
     def __init__(self, cache: Cache):
         self._cache = cache
 
-    # Keys are versioned (PRD 0006). Entries written before the project and
-    # classification fields existed live under the old keys and are never read,
-    # so they cannot be served with a default classification.
+    # Keys are versioned (PRD 0006). Entries written before the classification was
+    # cached live under the old keys and are never read, so a private asset can't be
+    # taken for a legacy one.
     def _key(self, asset_id: UUID) -> str:
-        return f"v2:{asset_id}"
+        return f"v3:{asset_id}"
 
     def read(self, asset_id: UUID) -> AssetCacheLookup:
         entry = self._cache.read(self._key(asset_id))
@@ -50,7 +52,9 @@ class AssetCache:
         return AssetCacheLookup(
             cached=True,
             metadata=AssetServeMetadata(
-                mime_type=entry["mime_type"], filename=entry["filename"]
+                mime_type=entry["mime_type"],
+                filename=entry["filename"],
+                classification=entry["classification"],
             ),
         )
 
@@ -61,6 +65,7 @@ class AssetCache:
                 "found": True,
                 "mime_type": metadata.mime_type,
                 "filename": metadata.filename,
+                "classification": metadata.classification,
             },
             ttl=POSITIVE_TTL_SECONDS,
         )

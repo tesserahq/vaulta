@@ -146,7 +146,7 @@ class TestAssetsRouter:
             response = client.delete(f"/assets/{setup_asset.id}")
 
             assert response.status_code == 200
-            underlying.delete.assert_called_once_with(f"v2:{setup_asset.id}")
+            underlying.delete.assert_called_once_with(f"v3:{setup_asset.id}")
         finally:
             del client.app.dependency_overrides[get_asset_cache]
 
@@ -309,6 +309,7 @@ class TestServeAssetRoute:
             "found": True,
             "mime_type": setup_asset.mime_type,
             "filename": setup_asset.filename,
+            "classification": None,
         }
         cache = AssetCache(underlying)
 
@@ -341,6 +342,7 @@ class TestServeAssetRoute:
             "found": True,
             "mime_type": setup_asset.mime_type,
             "filename": setup_asset.filename,
+            "classification": None,
         }
         cache = AssetCache(underlying)
 
@@ -382,11 +384,12 @@ class TestServeAssetRoute:
 
             assert response.status_code == 200
             underlying.write.assert_called_once_with(
-                f"v2:{setup_asset.id}",
+                f"v3:{setup_asset.id}",
                 {
                     "found": True,
                     "mime_type": setup_asset.mime_type,
                     "filename": setup_asset.filename,
+                    "classification": None,
                 },
                 ttl=600,
             )
@@ -410,7 +413,7 @@ class TestServeAssetRoute:
 
             assert response.status_code == 404
             underlying.write.assert_called_once_with(
-                f"v2:{missing_id}", {"found": False}, ttl=60
+                f"v3:{missing_id}", {"found": False}, ttl=60
             )
         finally:
             del client.app.dependency_overrides[get_asset_cache]
@@ -489,6 +492,7 @@ class TestServeAssetRoute:
             "found": True,
             "mime_type": "image/jpeg",
             "filename": filename,
+            "classification": None,
         }
         return AssetCache(underlying)
 

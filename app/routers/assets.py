@@ -315,7 +315,11 @@ async def serve_asset_via_signed_url(
     db: Session = Depends(get_db),
     cache: AssetCache = Depends(get_asset_cache),
 ):
-    """Serve a file via signed URL payload for public access."""
+    """Serve a shareable file to anyone who has its signed URL.
+
+    A private asset returns 404 even when the signature is valid: a signature isn't a
+    login (PRD 0006). Its readers use ``GET /assets/{asset_id}/content``.
+    """
     try:
         # Verify the signed URL payload and get the asset ID
         asset_id = verify_signed_url(payload)
@@ -329,7 +333,10 @@ async def serve_asset_via_signed_url(
             _load_serving_metadata, asset_uuid, db, cache
         )
 
-        if metadata is None:
+        if (
+            metadata is None
+            or metadata.classification == AssetClassification.PRIVATE.value
+        ):
             raise HTTPException(status_code=404, detail="Asset not found")
 
         # Asset bytes never change for a given id, so serve URLs (e.g. images
@@ -500,6 +507,7 @@ def upload_asset_endpoint(
         description=(
             "Optional: request a long-lived signed serve_url (seconds), "
             "for content embedded outside the app (e.g. email images). "
+            "Needs visibility 'shareable': a private asset isn't served by URL. "
             "Capped server-side by MAX_SERVE_URL_EXPIRY. Omit for the "
             "default short-lived URL."
         ),
