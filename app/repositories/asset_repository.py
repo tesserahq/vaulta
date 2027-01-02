@@ -39,6 +39,15 @@ class AssetRepository:
             self.db.refresh(db_asset)
         return db_asset
 
+    def assign_project(self, asset_id: UUID, project_id: UUID) -> bool:
+        """Record an asset's project, unless it has one by now. Does not commit."""
+        updated = (
+            self.db.query(Asset)
+            .filter(Asset.id == asset_id, Asset.project_id.is_(None))
+            .update({Asset.project_id: project_id}, synchronize_session="fetch")
+        )
+        return updated == 1
+
     def delete_asset(self, asset_id: UUID) -> bool:
         """Delete an asset."""
         db_asset = self.db.query(Asset).filter(Asset.id == asset_id).first()
