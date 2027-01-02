@@ -22,7 +22,9 @@ def get_asset_for_serving(
         return None
 
     metadata = AssetServeMetadata(
-        mime_type=str(asset.mime_type), filename=str(asset.filename)
+        mime_type=str(asset.mime_type),
+        filename=str(asset.filename),
+        classification=asset.classification,
     )
     cache.write_found(asset_id, metadata)
     return metadata

@@ -98,6 +98,8 @@ A caller's own user ID is also a valid `project_id`: their personal space, where
 
 Assets uploaded before projects existed have no `project_id`. `python -m app.cli.assign_asset_projects` records it from a list a product makes from its own records, as PRD 0006 requires. It only reports unless given `--apply`, never changes an existing project, and leaves assets alone when their uploader or `account_id` label disagrees with the list.
 
+`GET /assets/serve/{payload}` needs no login, so it sends only `shareable` assets, and legacy ones with no classification, which keeps links in old emails working. A `private` asset is a 404 there even with a valid signature.
+
 Uploads are untrusted, so this route and `/assets/serve` send `nosniff`, and sandbox every type with a Content-Security-Policy, except an exact list of PDF, image, audio and video types that can't run scripts and that browsers couldn't show sandboxed.
 
 An asset the caller may not access returns 404, the same as one that doesn't exist. A Custos failure returns 503 for every ID, so an outage doesn't reveal which assets exist either.
